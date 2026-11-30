@@ -196,8 +196,13 @@ impl AppState {
             }
             return;
         }
-        if !self.active_slot().refreshing {
+        if !self.is_active_refresh_animating(Instant::now()) {
             self.stop_refresh_feedback();
+            if unsafe { IsWindowVisible(self.flyout) }.as_bool() {
+                unsafe {
+                    let _ = InvalidateRect(Some(self.flyout), None, false);
+                }
+            }
             return;
         }
         if unsafe { IsWindowVisible(self.flyout) }.as_bool() {
@@ -215,6 +220,7 @@ impl AppState {
     pub(super) fn stop_refresh_feedback(&mut self) {
         self.refresh_feedback = false;
         self.refresh_animation_started = None;
+        self.gemini_cooldown_pulse_until = None;
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_REFRESH_ANIMATION);
         }
@@ -274,6 +280,7 @@ impl AppState {
             crate::history::monday_of(Local::now().date_naive());
         self.refresh_button_pressed = false;
         self.refresh_animation_started = None;
+        self.gemini_cooldown_pulse_until = None;
         if !self.active_slot().refreshing {
             self.refresh_feedback = false;
         }
@@ -332,8 +339,7 @@ impl AppState {
         if self.settings.provider == ProviderKind::Gemini {
             self.poll_gemini_local_file(false);
         }
-        if self.refresh_feedback
-            && self.active_slot().refreshing
+        if self.is_active_refresh_animating(Instant::now())
             && self.refresh_animation_started.is_none()
         {
             self.start_refresh_animation();

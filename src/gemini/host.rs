@@ -56,8 +56,11 @@ const USAGE_CHAR_DELAY_MIN_MS: u64 = 50;
 const USAGE_CHAR_DELAY_MAX_MS: u64 = 150;
 const USAGE_ENTER_DELAY_MIN_MS: u64 = 100;
 const USAGE_ENTER_DELAY_MAX_MS: u64 = 300;
-const USAGE_PANEL_CLOSE_MIN_MS: u64 = 3_000;
-const USAGE_PANEL_CLOSE_MAX_MS: u64 = 8_000;
+const USAGE_POLL_INTERVAL_MS: u64 = 200;
+const USAGE_POST_UPDATE_CLOSE_MIN_MS: u64 = 1_000;
+const USAGE_POST_UPDATE_CLOSE_MAX_MS: u64 = 3_000;
+const USAGE_FALLBACK_CLOSE_MIN_MS: u64 = 8_000;
+const USAGE_FALLBACK_CLOSE_MAX_MS: u64 = 12_000;
 const USAGE_SLEEP_SLICE_MS: u64 = 100;
 
 static KEYSTROKE_RNG_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -67,7 +70,8 @@ struct UsageKeystrokeTiming {
     clear_settle_ms: u64,
     char_delays_ms: [u64; 5],
     enter_delay_ms: u64,
-    panel_close_delay_ms: u64,
+    post_update_close_delay_ms: u64,
+    fallback_close_timeout_ms: u64,
 }
 
 impl UsageKeystrokeTiming {
@@ -104,8 +108,17 @@ impl UsageKeystrokeTiming {
             next_range(USAGE_CHAR_DELAY_MIN_MS, USAGE_CHAR_DELAY_MAX_MS),
         ];
         let enter_delay_ms = next_range(USAGE_ENTER_DELAY_MIN_MS, USAGE_ENTER_DELAY_MAX_MS);
-        let panel_close_delay_ms = next_range(USAGE_PANEL_CLOSE_MIN_MS, USAGE_PANEL_CLOSE_MAX_MS);
-        Self { clear_settle_ms, char_delays_ms, enter_delay_ms, panel_close_delay_ms }
+        let post_update_close_delay_ms =
+            next_range(USAGE_POST_UPDATE_CLOSE_MIN_MS, USAGE_POST_UPDATE_CLOSE_MAX_MS);
+        let fallback_close_timeout_ms =
+            next_range(USAGE_FALLBACK_CLOSE_MIN_MS, USAGE_FALLBACK_CLOSE_MAX_MS);
+        Self {
+            clear_settle_ms,
+            char_delays_ms,
+            enter_delay_ms,
+            post_update_close_delay_ms,
+            fallback_close_timeout_ms,
+        }
     }
 }
 
@@ -238,6 +251,7 @@ pub(crate) struct HostedAgy {
     job: Option<OwnedHandle>,
     pty: Option<OwnedPseudoConsole>,
     pty_input_write: Arc<Mutex<Option<File>>>,
+    quota_path: PathBuf,
     cancel: Arc<AtomicBool>,
     usage_refresh_in_flight: Arc<AtomicBool>,
     process: Option<OwnedHandle>,
@@ -267,6 +281,63 @@ fn sleep_interruptible(total_ms: u64, cancel: &AtomicBool) -> bool {
         remaining -= step;
     }
     !cancel.load(Ordering::Acquire)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SmartPanelWaitOutcome {
+    UpdatedThenClosed,
+    FallbackTimeout,
+    Cancelled,
+}
+
+fn quota_file_mtime(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).ok()?.modified().ok()
+}
+
+fn has_quota_file_advanced(path: &Path, baseline: Option<SystemTime>) -> bool {
+    let Some(current) = quota_file_mtime(path) else {
+        return false;
+    };
+    match baseline {
+        Some(prev) => current > prev,
+        None => true,
+    }
+}
+
+fn wait_for_usage_panel_close<F>(
+    post_update_delay_ms: u64,
+    fallback_timeout_ms: u64,
+    poll_interval_ms: u64,
+    cancel: &AtomicBool,
+    mut has_updated: F,
+) -> SmartPanelWaitOutcome
+where
+    F: FnMut() -> bool,
+{
+    let start = Instant::now();
+    let fallback_timeout = Duration::from_millis(fallback_timeout_ms);
+    let poll_interval = Duration::from_millis(poll_interval_ms.max(1));
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return SmartPanelWaitOutcome::Cancelled;
+        }
+        if has_updated() {
+            return if sleep_interruptible(post_update_delay_ms, cancel) {
+                SmartPanelWaitOutcome::UpdatedThenClosed
+            } else {
+                SmartPanelWaitOutcome::Cancelled
+            };
+        }
+        let elapsed = start.elapsed();
+        if elapsed >= fallback_timeout {
+            return SmartPanelWaitOutcome::FallbackTimeout;
+        }
+        let step = (fallback_timeout - elapsed).min(poll_interval);
+        let step_ms = u64::try_from(step.as_millis()).unwrap_or(u64::MAX).max(1);
+        if !sleep_interruptible(step_ms, cancel) {
+            return SmartPanelWaitOutcome::Cancelled;
+        }
+    }
 }
 
 fn write_pty_bytes(input: &Mutex<Option<File>>, cancel: &AtomicBool, bytes: &[u8]) -> bool {
@@ -310,6 +381,7 @@ impl HostedAgy {
             return Ok(false);
         }
         let input = Arc::clone(&self.pty_input_write);
+        let quota_path = self.quota_path.clone();
         let cancel = Arc::clone(&self.cancel);
         let in_flight = Arc::clone(&self.usage_refresh_in_flight);
         let timing = UsageKeystrokeTiming::random();
@@ -318,6 +390,7 @@ impl HostedAgy {
             .stack_size(128 * 1024)
             .spawn(move || {
                 let _guard = InFlightGuard(in_flight);
+                let baseline_mtime = quota_file_mtime(&quota_path);
                 // 1. Esc (dismiss any open panel/completion) + Ctrl+U (clear any stray input).
                 if !write_pty_bytes(&input, &cancel, b"\x1b\x15") {
                     return;
@@ -344,9 +417,17 @@ impl HostedAgy {
                 if !write_pty_bytes(&input, &cancel, b"\r") {
                     return;
                 }
-                // 3. Allow Models & Quota panel to refresh quota and invoke statusLine with a
-                //    natural randomized 3–8 s dwell, then press Esc to return to idle.
-                if !sleep_interruptible(timing.panel_close_delay_ms, &cancel) {
+                // 3. Poll `agy-quota.json` mtime every ~200 ms (metadata-only, zero lock
+                //    contention). Once updated, dwell a natural 1–3 s before pressing Esc;
+                //    under slow networks fall back after a randomized 8–12 s cap.
+                let wait_outcome = wait_for_usage_panel_close(
+                    timing.post_update_close_delay_ms,
+                    timing.fallback_close_timeout_ms,
+                    USAGE_POLL_INTERVAL_MS,
+                    &cancel,
+                    || has_quota_file_advanced(&quota_path, baseline_mtime),
+                );
+                if wait_outcome == SmartPanelWaitOutcome::Cancelled {
                     return;
                 }
                 let _ = write_pty_bytes(&input, &cancel, b"\x1b");
@@ -739,6 +820,7 @@ fn spawn_hosted_agy(agy_exe: &Path, config: &AgyHostConfig) -> Result<HostedAgy,
         job: Some(job),
         pty: Some(pty),
         pty_input_write: Arc::new(Mutex::new(Some(pty_input_write))),
+        quota_path: config.quota_path.clone(),
         cancel: Arc::new(AtomicBool::new(false)),
         usage_refresh_in_flight: Arc::new(AtomicBool::new(false)),
         process: Some(process_handle),
@@ -1211,6 +1293,7 @@ mod tests {
             job: Some(job),
             pty: Some(pty),
             pty_input_write: Arc::new(Mutex::new(Some(pty_input_write))),
+            quota_path: std::env::temp_dir().join("codex-status-unused-test-quota.json"),
             cancel: Arc::new(AtomicBool::new(false)),
             usage_refresh_in_flight: Arc::new(AtomicBool::new(false)),
             process: Some(process_handle),
@@ -1237,7 +1320,8 @@ mod tests {
 
     #[test]
     fn usage_keystroke_timing_stays_within_humanized_bounds_and_varies() {
-        let mut close_delays = HashSet::new();
+        let mut post_delays = HashSet::new();
+        let mut fallback_caps = HashSet::new();
         let mut enter_delays = HashSet::new();
         for seed in 1_u64..=32 {
             let t = UsageKeystrokeTiming::from_seed(seed);
@@ -1252,13 +1336,76 @@ mod tests {
                 (USAGE_ENTER_DELAY_MIN_MS..=USAGE_ENTER_DELAY_MAX_MS).contains(&t.enter_delay_ms)
             );
             assert!(
-                (USAGE_PANEL_CLOSE_MIN_MS..=USAGE_PANEL_CLOSE_MAX_MS)
-                    .contains(&t.panel_close_delay_ms)
+                (USAGE_POST_UPDATE_CLOSE_MIN_MS..=USAGE_POST_UPDATE_CLOSE_MAX_MS)
+                    .contains(&t.post_update_close_delay_ms)
             );
-            close_delays.insert(t.panel_close_delay_ms);
+            assert!(
+                (USAGE_FALLBACK_CLOSE_MIN_MS..=USAGE_FALLBACK_CLOSE_MAX_MS)
+                    .contains(&t.fallback_close_timeout_ms)
+            );
+            post_delays.insert(t.post_update_close_delay_ms);
+            fallback_caps.insert(t.fallback_close_timeout_ms);
             enter_delays.insert(t.enter_delay_ms);
         }
-        assert!(close_delays.len() > 1, "panel close delay should vary across seeds");
+        assert!(post_delays.len() > 1, "post-update close delay should vary across seeds");
+        assert!(fallback_caps.len() > 1, "fallback timeout should vary across seeds");
         assert!(enter_delays.len() > 1, "enter delay should vary across seeds");
+    }
+
+    #[test]
+    fn smart_panel_wait_closes_after_update_falls_back_on_timeout_and_cancels_promptly() {
+        let cancel = AtomicBool::new(false);
+
+        // 1. Detects update on the 2nd poll and adds post-update delay before closing.
+        let mut polls = 0_u32;
+        let start = Instant::now();
+        let outcome = wait_for_usage_panel_close(60, 1_000, 20, &cancel, || {
+            polls += 1;
+            polls >= 2
+        });
+        assert_eq!(outcome, SmartPanelWaitOutcome::UpdatedThenClosed);
+        assert!(start.elapsed() >= Duration::from_millis(70));
+        assert!(start.elapsed() < Duration::from_millis(500));
+
+        // 2. Never updates -> falls back cleanly at timeout cap.
+        let start = Instant::now();
+        let outcome = wait_for_usage_panel_close(500, 90, 20, &cancel, || false);
+        assert_eq!(outcome, SmartPanelWaitOutcome::FallbackTimeout);
+        assert!(start.elapsed() >= Duration::from_millis(80));
+        assert!(start.elapsed() < Duration::from_millis(400));
+
+        // 3. Cancel signal interrupts immediately.
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&cancel_flag);
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(40));
+            cancel_trigger.store(true, Ordering::Release);
+        });
+        let start = Instant::now();
+        let outcome = wait_for_usage_panel_close(2_000, 5_000, 20, &cancel_flag, || false);
+        handle.join().unwrap();
+        assert_eq!(outcome, SmartPanelWaitOutcome::Cancelled);
+        assert!(start.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn has_quota_file_advanced_detects_creation_and_mtime_advance() {
+        let suffix = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("codex-status-smart-esc-{suffix}"));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("agy-quota.json");
+
+        assert!(!has_quota_file_advanced(&path, None));
+        fs::write(&path, b"{}").unwrap();
+        assert!(has_quota_file_advanced(&path, None));
+
+        let baseline = quota_file_mtime(&path);
+        assert!(!has_quota_file_advanced(&path, baseline));
+
+        thread::sleep(Duration::from_millis(25));
+        fs::write(&path, b"{\"updated_at\":1}").unwrap();
+        assert!(has_quota_file_advanced(&path, baseline));
+
+        fs::remove_dir_all(dir).unwrap();
     }
 }

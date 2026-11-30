@@ -1,7 +1,10 @@
 use crate::app_server::{AppServerClient, AppServerFailure, AppServerSnapshot};
 use crate::history::UsageLedger;
 use crate::icon::OwnedIcon;
-use crate::model::{DisplayState, ProviderKind, QuotaAvailability, QuotaKind, RefreshState};
+use crate::model::{
+    DisplayState, GeminiHeaderStatus, GeminiHostPresence, ProviderKind, QuotaAvailability,
+    QuotaKind, RefreshState,
+};
 use crate::settings::{AppStore, Settings};
 use crate::{startup, ui, updater};
 use chrono::Utc;
@@ -116,6 +119,7 @@ const REFRESH_ANIMATION_INTERVAL_MS: u32 = 16;
 const RESET_RESULT_POLL_INTERVAL_MS: u32 = 250;
 const GEMINI_FAST_SYNC_INTERVAL_MS: u32 = 2_000;
 const GEMINI_FAST_SYNC_WINDOW: Duration = Duration::from_secs(30);
+const GEMINI_COOLDOWN_PULSE_DURATION: Duration = Duration::from_millis(600);
 
 const HISTORY_SAVE_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const BACKGROUND_PREFETCH_INTERVAL: Duration = Duration::from_secs(15 * 60);
@@ -209,6 +213,29 @@ struct GeminiHostStartOutcome {
 
 fn should_run_gemini_host(provider: ProviderKind, gemini_host_enabled: bool) -> bool {
     provider == ProviderKind::Gemini && gemini_host_enabled
+}
+
+fn resolve_gemini_host_presence(
+    host_running: bool,
+    host_starting: bool,
+    unresponsive: bool,
+) -> GeminiHostPresence {
+    if host_running && !unresponsive {
+        GeminiHostPresence::Online
+    } else if host_starting {
+        GeminiHostPresence::Starting
+    } else {
+        GeminiHostPresence::Offline
+    }
+}
+
+fn gemini_refresh_animation_active(
+    host_starting: bool,
+    pending_sync: bool,
+    pulse_until: Option<Instant>,
+    now: Instant,
+) -> bool {
+    host_starting || pending_sync || pulse_until.is_some_and(|until| now < until)
 }
 
 struct ProviderSlot {
@@ -349,7 +376,9 @@ struct AppState {
     gemini_host_results_tx: SyncSender<GeminiHostStartOutcome>,
     gemini_scheduler: crate::gemini::ActivityRefreshScheduler,
     gemini_last_file_stamp: Option<(Option<std::time::SystemTime>, u64)>,
+    gemini_last_updated_at: Option<i64>,
     gemini_fast_sync_until: Option<Instant>,
+    gemini_cooldown_pulse_until: Option<Instant>,
     providers: [ProviderSlot; 2],
     refresh_results: Receiver<RefreshOutcome>,
     refresh_results_tx: SyncSender<RefreshOutcome>,
@@ -493,7 +522,9 @@ pub fn run() -> Result<(), AppError> {
         gemini_host_results_tx,
         gemini_scheduler: crate::gemini::ActivityRefreshScheduler::new(),
         gemini_last_file_stamp: None,
+        gemini_last_updated_at: None,
         gemini_fast_sync_until: None,
+        gemini_cooldown_pulse_until: None,
         providers: Default::default(),
         refresh_results,
         refresh_results_tx,
@@ -713,6 +744,7 @@ unsafe extern "system" fn main_window_proc(
                     return LRESULT(0);
                 }
                 WM_PREWARM_FLYOUT => {
+                    let gemini_status = state.gemini_header_status();
                     let history = state.history_view();
                     ui::prewarm_card_renderer(
                         state.flyout,
@@ -722,6 +754,7 @@ unsafe extern "system" fn main_window_proc(
                         state.theme,
                         ui::CardView {
                             provider: state.settings.provider,
+                            gemini_status,
                             reset: Some(&state.reset_panel),
                             history,
                             navigation: &state.history_navigation,
@@ -842,6 +875,7 @@ unsafe extern "system" fn flyout_window_proc(
         match message {
             WM_PAINT if !state_ptr.is_null() => {
                 let state = &mut *state_ptr;
+                let gemini_status = state.gemini_header_status();
                 let history = state.history_view();
                 let full_history_render = ui::paint_card(
                     hwnd,
@@ -851,6 +885,7 @@ unsafe extern "system" fn flyout_window_proc(
                     state.theme,
                     ui::CardView {
                         provider: state.settings.provider,
+                        gemini_status,
                         reset: Some(&state.reset_panel),
                         history,
                         navigation: &state.history_navigation,
@@ -913,8 +948,7 @@ unsafe extern "system" fn flyout_window_proc(
                 let active_display = &state.active_slot().display;
                 if (state.history_navigation.page == ui::HistoryPage::Main
                     || state.full_history_render)
-                    && !state.active_slot().refreshing
-                    && !state.refresh_feedback
+                    && state.can_click_refresh_button(Instant::now())
                     && ui::refresh_button_hit_test(active_display, x, y, dpi)
                 {
                     state.refresh_button_pressed = true;
@@ -960,7 +994,7 @@ unsafe extern "system" fn flyout_window_proc(
                         ui::refresh_button_hit_test(&state.active_slot().display, x, y, dpi);
                     state.refresh_button_pressed = false;
                     let _ = ReleaseCapture();
-                    if activate && !state.active_slot().refreshing && !state.refresh_feedback {
+                    if activate && state.can_click_refresh_button(Instant::now()) {
                         state.start_refresh(true);
                         state.prefetch_other_provider(true);
                     }
@@ -1267,6 +1301,63 @@ impl AppState {
         self.gemini_host_starting
     }
 
+    pub(super) fn is_active_refresh_animating(&self, now: Instant) -> bool {
+        match self.settings.provider {
+            ProviderKind::Gemini => gemini_refresh_animation_active(
+                self.gemini_host_starting,
+                self.gemini_scheduler.has_pending_sync(),
+                self.gemini_cooldown_pulse_until,
+                now,
+            ),
+            ProviderKind::Codex => self.refresh_feedback && self.active_slot().refreshing,
+        }
+    }
+
+    fn can_click_refresh_button(&self, now: Instant) -> bool {
+        match self.settings.provider {
+            ProviderKind::Gemini => !self.is_active_refresh_animating(now),
+            ProviderKind::Codex => !self.active_slot().refreshing && !self.refresh_feedback,
+        }
+    }
+
+    fn gemini_header_status(&mut self) -> Option<GeminiHeaderStatus> {
+        if self.settings.provider != ProviderKind::Gemini {
+            return None;
+        }
+        let running = self.gemini_host_running();
+        let presence = resolve_gemini_host_presence(
+            running,
+            self.gemini_host_starting,
+            self.gemini_scheduler.is_unresponsive(),
+        );
+        let last_updated_at = self
+            .slot(ProviderKind::Gemini)
+            .display
+            .snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.fetched_at)
+            .or(self.gemini_last_updated_at);
+        Some(GeminiHeaderStatus { presence, last_updated_at })
+    }
+
+    fn sync_gemini_refresh_animation(&mut self) {
+        if self.settings.provider != ProviderKind::Gemini {
+            return;
+        }
+        if self.is_active_refresh_animating(Instant::now()) {
+            if self.refresh_animation_started.is_none()
+                && unsafe { IsWindowVisible(self.flyout) }.as_bool()
+            {
+                self.start_refresh_animation();
+            }
+        } else if self.refresh_animation_started.is_some() {
+            self.stop_refresh_feedback();
+            unsafe {
+                let _ = InvalidateRect(Some(self.flyout), None, false);
+            }
+        }
+    }
+
     fn gemini_quota_path(&self) -> PathBuf {
         self.gemini_host
             .as_ref()
@@ -1312,13 +1403,19 @@ impl AppState {
                 );
             }
         }
+        self.sync_gemini_refresh_animation();
+        unsafe {
+            let _ = InvalidateRect(Some(self.flyout), None, false);
+        }
     }
 
     pub(super) fn stop_gemini_host_async(&mut self) {
         self.gemini_host_starting = false;
         self.gemini_host_start_gen = self.gemini_host_start_gen.wrapping_add(1);
+        self.gemini_cooldown_pulse_until = None;
         self.stop_gemini_fast_sync();
         self.gemini_scheduler.reset();
+        self.sync_gemini_refresh_animation();
         if let Some(session) = self.gemini_host.as_mut().and_then(|h| h.take_session()) {
             let _ = thread::Builder::new()
                 .name("codex-status-agy-stop".to_owned())
@@ -1425,7 +1522,9 @@ impl AppState {
         if dispatched {
             let newly_unresponsive =
                 self.gemini_scheduler.record_refresh_triggered(Instant::now(), baseline);
+            self.gemini_cooldown_pulse_until = None;
             self.start_gemini_fast_sync();
+            self.sync_gemini_refresh_animation();
             if newly_unresponsive {
                 self.notify_gemini_statusline_unresponsive();
             }
@@ -1475,6 +1574,7 @@ impl AppState {
             }
             self.stop_gemini_fast_sync();
         }
+        self.sync_gemini_refresh_animation();
     }
 
     pub(super) fn poll_gemini_local_file(&mut self, force_read: bool) {
@@ -1490,13 +1590,20 @@ impl AppState {
 
     pub(super) fn refresh_gemini_local(&mut self, force: bool) {
         if force && self.settings.provider == ProviderKind::Gemini {
+            let now = Instant::now();
             if self.gemini_host_running() {
-                if self.gemini_scheduler.can_trigger_manual_refresh(Instant::now()) {
+                if self.gemini_scheduler.can_trigger_manual_refresh(now) {
                     self.trigger_gemini_usage_refresh();
+                }
+                if !self.gemini_scheduler.has_pending_sync() {
+                    self.gemini_cooldown_pulse_until = Some(now + GEMINI_COOLDOWN_PULSE_DURATION);
                 }
             } else if self.settings.gemini_host_enabled {
                 self.request_start_gemini_host(false);
+            } else {
+                self.gemini_cooldown_pulse_until = Some(now + GEMINI_COOLDOWN_PULSE_DURATION);
             }
+            self.sync_gemini_refresh_animation();
         }
         let status = match self.gemini_host.as_mut() {
             Some(host) => host.status(),
@@ -1504,6 +1611,9 @@ impl AppState {
         };
         self.gemini_last_file_stamp = self.current_gemini_file_stamp();
         let updated_at = self.current_gemini_updated_at();
+        if let Some(ts) = updated_at {
+            self.gemini_last_updated_at = Some(ts);
+        }
         self.gemini_scheduler.observe_quota_updated_at(updated_at);
         let quota_path = self.gemini_quota_path();
         let mut result = crate::gemini::fetch(&quota_path, status);
@@ -1555,7 +1665,9 @@ impl AppState {
         if is_active {
             self.reset_panel.pressed = None;
             self.reset_panel.hovered = None;
-            if outcome.complete || outcome.result.is_ok() {
+            if outcome.provider == ProviderKind::Gemini {
+                self.sync_gemini_refresh_animation();
+            } else if outcome.complete || outcome.result.is_ok() {
                 self.stop_refresh_feedback();
             }
         }
@@ -2161,5 +2273,36 @@ mod tests {
             ),
             "内置 agy statusLine 无响应，请在托盘菜单中重启"
         );
+    }
+
+    #[test]
+    fn gemini_presence_maps_running_starting_unresponsive_and_stopped() {
+        assert_eq!(resolve_gemini_host_presence(true, false, false), GeminiHostPresence::Online);
+        assert_eq!(resolve_gemini_host_presence(true, false, true), GeminiHostPresence::Offline);
+        assert_eq!(resolve_gemini_host_presence(false, true, false), GeminiHostPresence::Starting);
+        assert_eq!(resolve_gemini_host_presence(false, false, false), GeminiHostPresence::Offline);
+    }
+
+    #[test]
+    fn gemini_refresh_animation_tracks_starting_pending_sync_and_cooldown_pulse() {
+        let now = Instant::now();
+        assert!(!gemini_refresh_animation_active(false, false, None, now));
+        assert!(gemini_refresh_animation_active(true, false, None, now));
+        assert!(gemini_refresh_animation_active(false, true, None, now));
+
+        let pulse_until = Some(now + GEMINI_COOLDOWN_PULSE_DURATION);
+        assert!(gemini_refresh_animation_active(false, false, pulse_until, now));
+        assert!(gemini_refresh_animation_active(
+            false,
+            false,
+            pulse_until,
+            now + Duration::from_millis(599),
+        ));
+        assert!(!gemini_refresh_animation_active(
+            false,
+            false,
+            pulse_until,
+            now + GEMINI_COOLDOWN_PULSE_DURATION,
+        ));
     }
 }

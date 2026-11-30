@@ -2,9 +2,10 @@
 
 use super::CardView;
 use super::format::{
-    AccountMetrics, ClaudeSummaryRows, ClaudeWindowSummary, Locale, WeeklyUsageMetrics,
-    account_metrics, claude_summary_rows, header_title, quota_label, reset_details, resource_label,
-    theoretical_remaining_percent, ui_font_face, updated_text, version_text, weekly_usage_metrics,
+    AccountMetrics, ClaudeSummaryRows, ClaudeWindowSummary, HeaderStatusTone, Locale,
+    WeeklyUsageMetrics, account_metrics, claude_summary_rows, header_status_display, header_title,
+    quota_label, reset_details, resource_label, theoretical_remaining_percent, ui_font_face,
+    version_text, weekly_usage_metrics,
 };
 use super::history_view::{HistoryNavigation, HistoryPage, ResourcePage, UsageSummaryWeek};
 use super::layout::{
@@ -20,7 +21,8 @@ use super::layout::{
 };
 use super::theme::{
     Theme, accent_for, inner_track_color, interactive_text_color, outer_track_color,
-    panel_title_color, quota_bar_color, quota_card_colors, refresh_icon_color, theoretical_color,
+    panel_title_color, quota_bar_color, quota_card_colors, refresh_icon_color,
+    status_offline_color, status_online_color, theoretical_color,
 };
 use crate::history::UsageHistoryView;
 use crate::model::{DisplayState, ProviderKind, QuotaAvailability, QuotaKind, QuotaWindow};
@@ -129,23 +131,21 @@ pub(super) unsafe fn draw_card(
             theme.muted,
         );
 
-        draw_text_right_bottom(
+        draw_header_status(
             hdc,
+            state,
             locale,
-            &updated_text(state, locale, interaction.refresh_feedback),
-            RECT {
-                left: scale(190, dpi),
-                top: scale(HEADER_TEXT_TOP, dpi),
-                right: width
+            theme,
+            view,
+            (
+                scale(190, dpi),
+                width
                     - scale(
                         REFRESH_BUTTON_RIGHT + REFRESH_BUTTON_RADIUS * 2 + REFRESH_BUTTON_GAP,
                         dpi,
                     ),
-                bottom: scale(HEADER_TEXT_BOTTOM, dpi),
-            },
-            scale(11, dpi),
-            FW_NORMAL.0 as i32,
-            theme.muted,
+            ),
+            dpi,
         );
         let (refresh_x, refresh_y) = refresh_button_center(dimensions.width);
         draw_refresh_icon(
@@ -248,6 +248,70 @@ pub(super) unsafe fn draw_card(
                     interaction.hovered_history_values,
                 );
             }
+        }
+    }
+}
+
+unsafe fn draw_header_status(
+    hdc: HDC,
+    state: &DisplayState,
+    locale: Locale,
+    theme: Theme,
+    view: CardView<'_>,
+    (min_left, right): (i32, i32),
+    dpi: u32,
+) {
+    unsafe {
+        let status = header_status_display(
+            view.provider,
+            state,
+            locale,
+            view.interaction.refresh_feedback,
+            view.gemini_status,
+        );
+        let primary_color = match status.tone {
+            HeaderStatusTone::Online => status_online_color(theme),
+            HeaderStatusTone::Offline => status_offline_color(theme),
+            HeaderStatusTone::Muted => theme.muted,
+        };
+        let top = scale(HEADER_TEXT_TOP, dpi);
+        let bottom = scale(HEADER_TEXT_BOTTOM, dpi);
+        let height = scale(11, dpi);
+        let weight = FW_NORMAL.0 as i32;
+        if let Some(secondary) = status.secondary.as_deref() {
+            let secondary_width = measure_text_width(hdc, locale, secondary, height, weight);
+            let secondary_left = (right - secondary_width).max(min_left);
+            draw_text_right_bottom(
+                hdc,
+                locale,
+                secondary,
+                RECT { left: secondary_left, top, right, bottom },
+                height,
+                weight,
+                theme.muted,
+            );
+            let primary_right = (secondary_left - scale(4, dpi)).max(min_left);
+            if primary_right > min_left {
+                draw_text_right_bottom(
+                    hdc,
+                    locale,
+                    &status.primary,
+                    RECT { left: min_left, top, right: primary_right, bottom },
+                    height,
+                    weight,
+                    primary_color,
+                );
+            }
+        } else {
+            draw_text_right_bottom(
+                hdc,
+                locale,
+                &status.primary,
+                RECT { left: min_left, top, right, bottom },
+                height,
+                weight,
+                primary_color,
+            );
         }
     }
 }

@@ -6,9 +6,10 @@
 //! or device loss.
 
 use super::format::{
-    AccountMetrics, ClaudeWindowSummary, Locale, account_metrics, claude_summary_rows,
-    format_tokens, header_title, quota_label, reset_details, resource_label,
-    theoretical_remaining_percent, updated_text, version_text, weekly_usage_metrics,
+    AccountMetrics, ClaudeWindowSummary, HeaderStatusTone, Locale, account_metrics,
+    claude_summary_rows, format_tokens, header_status_display, header_title, quota_label,
+    reset_details, resource_label, theoretical_remaining_percent, updated_text, version_text,
+    weekly_usage_metrics,
 };
 use super::layout::{
     BOTTOM_DIVIDER_X, BOTTOM_METRICS_CARD, COMPACT_CLAUDE_FIVE_HOUR, COMPACT_CLAUDE_WEEKLY,
@@ -25,11 +26,13 @@ use super::layout::{
 use super::theme::{
     Theme, accent_for, inner_track_color, interactive_text_color, outer_track_color,
     panel_title_color, quota_bar_color, quota_card_colors, refresh_icon_color, rgb,
-    theoretical_color,
+    status_offline_color, status_online_color, theoretical_color,
 };
 use super::{CardInteraction, HistoryNavigation, HistoryPage, ResourcePage, UsageSummaryWeek};
 use crate::history::UsageHistoryView;
-use crate::model::{DisplayState, ProviderKind, QuotaAvailability, QuotaKind, QuotaWindow};
+use crate::model::{
+    DisplayState, GeminiHeaderStatus, ProviderKind, QuotaAvailability, QuotaKind, QuotaWindow,
+};
 use chrono::{Datelike, Duration, Local, NaiveDate};
 use std::cell::{Cell, RefCell};
 use windows::Win32::Foundation::{COLORREF, D2DERR_RECREATE_TARGET, HWND};
@@ -94,6 +97,7 @@ fn record_paint_failure(code: windows::core::HRESULT) -> bool {
 
 pub(super) struct PaintInput<'a> {
     pub provider: ProviderKind,
+    pub gemini_status: Option<GeminiHeaderStatus>,
     pub reset: Option<&'a crate::reset::ResetPanel>,
     pub hwnd: HWND,
     pub pixel_size: (i32, i32),
@@ -363,6 +367,8 @@ struct Palette {
     quota_warning: COLORREF,
     quota_critical: COLORREF,
     quota_unavailable: COLORREF,
+    status_online: COLORREF,
+    status_offline: COLORREF,
 }
 
 impl Palette {
@@ -411,6 +417,8 @@ impl Palette {
             quota_warning: quota_bar_color(Some(30), input.theme.high_contrast),
             quota_critical: quota_bar_color(Some(10), input.theme.high_contrast),
             quota_unavailable: quota_bar_color(None, input.theme.high_contrast),
+            status_online: status_online_color(input.theme),
+            status_offline: status_offline_color(input.theme),
         }
     }
 }
@@ -441,6 +449,8 @@ struct Brushes {
     quota_warning: ID2D1SolidColorBrush,
     quota_critical: ID2D1SolidColorBrush,
     quota_unavailable: ID2D1SolidColorBrush,
+    status_online: ID2D1SolidColorBrush,
+    status_offline: ID2D1SolidColorBrush,
     shadow_far: ID2D1SolidColorBrush,
     shadow_near: ID2D1SolidColorBrush,
     healthy_gradient: ID2D1LinearGradientBrush,
@@ -492,6 +502,8 @@ impl Brushes {
             quota_warning: brush(target, palette.quota_warning)?,
             quota_critical: brush(target, palette.quota_critical)?,
             quota_unavailable: brush(target, palette.quota_unavailable)?,
+            status_online: brush(target, palette.status_online)?,
+            status_offline: brush(target, palette.status_offline)?,
             shadow_far: alpha_brush(target, if palette.dark { 0.22 } else { 0.055 })?,
             shadow_near: alpha_brush(target, if palette.dark { 0.28 } else { 0.075 })?,
             healthy_gradient: gradient_brush(target, healthy.0, healthy.1)?,
@@ -757,20 +769,15 @@ fn draw_frame(
             &formats.stacked_detail,
             &brushes.text,
         );
-        draw_text(
+        draw_header_status(
             target,
-            &updated_text(input.state, input.locale, input.interaction.refresh_feedback),
-            rect(
-                190.0,
-                HEADER_TEXT_TOP as f32,
-                width
-                    - (REFRESH_BUTTON_RIGHT + REFRESH_BUTTON_RADIUS * 2 + REFRESH_BUTTON_GAP)
-                        as f32,
-                HEADER_TEXT_BOTTOM as f32,
-            ),
-            &formats.update,
-            &brushes.muted,
-        );
+            dwrite,
+            formats,
+            brushes,
+            input,
+            190.0,
+            width - (REFRESH_BUTTON_RIGHT + REFRESH_BUTTON_RADIUS * 2 + REFRESH_BUTTON_GAP) as f32,
+        )?;
         let (refresh_x, refresh_y) = refresh_button_center(dimensions.width);
         draw_refresh_icon(
             target,
@@ -809,18 +816,15 @@ fn draw_frame(
         &formats.metric_label,
         &brushes.muted,
     );
-    draw_text(
+    draw_header_status(
         target,
-        &updated_text(input.state, input.locale, input.interaction.refresh_feedback),
-        rect(
-            190.0,
-            HEADER_TEXT_TOP as f32,
-            width - (REFRESH_BUTTON_RIGHT + REFRESH_BUTTON_RADIUS * 2 + REFRESH_BUTTON_GAP) as f32,
-            HEADER_TEXT_BOTTOM as f32,
-        ),
-        &formats.update,
-        &brushes.muted,
-    );
+        dwrite,
+        formats,
+        brushes,
+        input,
+        190.0,
+        width - (REFRESH_BUTTON_RIGHT + REFRESH_BUTTON_RADIUS * 2 + REFRESH_BUTTON_GAP) as f32,
+    )?;
     let (refresh_x, refresh_y) = refresh_button_center(dimensions.width);
     draw_refresh_icon(
         target,
@@ -873,6 +877,62 @@ fn draw_frame(
             )?;
             draw_bottom_metrics(target, factory, dwrite, formats, brushes, input, &account);
         }
+    }
+    Ok(())
+}
+
+fn draw_header_status(
+    target: &ID2D1HwndRenderTarget,
+    dwrite: &IDWriteFactory,
+    formats: &FormatSet,
+    brushes: &Brushes,
+    input: &PaintInput<'_>,
+    min_left: f32,
+    right: f32,
+) -> Result<()> {
+    let status = header_status_display(
+        input.provider,
+        input.state,
+        input.locale,
+        input.interaction.refresh_feedback,
+        input.gemini_status,
+    );
+    let primary_brush = match status.tone {
+        HeaderStatusTone::Online => &brushes.status_online,
+        HeaderStatusTone::Offline => &brushes.status_offline,
+        HeaderStatusTone::Muted => &brushes.muted,
+    };
+    let top = HEADER_TEXT_TOP as f32;
+    let bottom = HEADER_TEXT_BOTTOM as f32;
+    if let Some(secondary) = status.secondary.as_deref() {
+        let secondary_width =
+            measure_text(dwrite, secondary, &formats.update)?.widthIncludingTrailingWhitespace;
+        let secondary_left = (right - secondary_width).max(min_left);
+        draw_text(
+            target,
+            secondary,
+            rect(secondary_left, top, right, bottom),
+            &formats.update,
+            &brushes.muted,
+        );
+        let primary_right = (secondary_left - 4.0).max(min_left);
+        if primary_right > min_left {
+            draw_text(
+                target,
+                &status.primary,
+                rect(min_left, top, primary_right, bottom),
+                &formats.update,
+                primary_brush,
+            );
+        }
+    } else {
+        draw_text(
+            target,
+            &status.primary,
+            rect(min_left, top, right, bottom),
+            &formats.update,
+            primary_brush,
+        );
     }
     Ok(())
 }

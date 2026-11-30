@@ -188,6 +188,26 @@ pub(super) fn interactive_text_color(theme: Theme, hovered: bool, secondary: boo
     if theme.dark { rgb(112, 194, 175) } else { rgb(18, 126, 103) }
 }
 
+pub(super) fn status_online_color(theme: Theme) -> COLORREF {
+    if theme.high_contrast {
+        rgb(80, 230, 150)
+    } else if theme.dark {
+        rgb(43, 190, 154)
+    } else {
+        rgb(16, 145, 112)
+    }
+}
+
+pub(super) fn status_offline_color(theme: Theme) -> COLORREF {
+    if theme.high_contrast {
+        rgb(255, 110, 110)
+    } else if theme.dark {
+        rgb(235, 96, 104)
+    } else {
+        rgb(205, 52, 62)
+    }
+}
+
 pub(super) fn accent_for(
     state: &DisplayState,
     percent: Option<u8>,
@@ -260,5 +280,27 @@ mod tests {
         };
         assert_ne!(outer_track_color(theme, true), quota_bar_color(Some(50), true));
         assert_ne!(inner_track_color(theme), theoretical_color(theme));
+    }
+
+    #[test]
+    fn online_and_offline_status_colors_stay_distinct_across_all_themes() {
+        for (dark, high_contrast) in [(false, false), (true, false), (true, true)] {
+            let theme = Theme {
+                dark,
+                tray_dark: dark,
+                high_contrast,
+                background: if dark { rgb(0, 0, 0) } else { rgb(243, 243, 243) },
+                surface: rgb(0, 0, 0),
+                surface_alt: rgb(0, 0, 0),
+                text: rgb(255, 255, 255),
+                muted: rgb(150, 150, 150),
+                line: rgb(200, 200, 200),
+            };
+            let online = status_online_color(theme);
+            let offline = status_offline_color(theme);
+            assert_ne!(online, offline);
+            assert_ne!(online, theme.background);
+            assert_ne!(offline, theme.background);
+        }
     }
 }

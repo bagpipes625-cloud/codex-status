@@ -3,7 +3,8 @@
 use super::history_view::{ResourcePage, UsageSummaryWeek};
 use crate::history::UsageHistoryView;
 use crate::model::{
-    AccountSummary, CreditBalance, DisplayState, ProviderKind, QuotaKind, QuotaWindow, RefreshState,
+    AccountSummary, CreditBalance, DisplayState, GeminiHeaderStatus, GeminiHostPresence,
+    ProviderKind, QuotaKind, QuotaWindow, RefreshState,
 };
 use chrono::{DateTime, Datelike, Local};
 use windows::Win32::Globalization::GetUserDefaultLocaleName;
@@ -94,21 +95,86 @@ pub fn tooltip(state: &DisplayState, preferred: QuotaKind, locale: Locale) -> St
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HeaderStatusTone {
+    Muted,
+    Online,
+    Offline,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct HeaderStatusDisplay {
+    pub primary: String,
+    pub tone: HeaderStatusTone,
+    pub secondary: Option<String>,
+}
+
+fn format_local_hhmm(timestamp: i64) -> Option<String> {
+    DateTime::from_timestamp(timestamp, 0)
+        .map(|time| time.with_timezone(&Local).format("%H:%M").to_string())
+}
+
 pub(super) fn updated_text(state: &DisplayState, locale: Locale, refresh_feedback: bool) -> String {
     if refresh_feedback || state.refresh_state == RefreshState::Loading {
         return locale.text("Refreshing…", "刷新中…").to_owned();
     }
-    let time = state
-        .snapshot
-        .as_ref()
-        .and_then(|snapshot| DateTime::from_timestamp(snapshot.fetched_at, 0))
-        .map(|time| time.with_timezone(&Local).format("%H:%M").to_string());
+    let time = state.snapshot.as_ref().and_then(|snapshot| format_local_hhmm(snapshot.fetched_at));
     let prefix = match state.refresh_state {
         RefreshState::Cached => locale.text("Cached", "缓存"),
         RefreshState::Unavailable => locale.text("Unavailable", "不可用"),
         _ => locale.text("Updated", "更新"),
     };
     time.map_or_else(|| prefix.to_owned(), |time| format!("{prefix} {time}"))
+}
+
+pub(super) fn header_status_display(
+    provider: ProviderKind,
+    state: &DisplayState,
+    locale: Locale,
+    refresh_feedback: bool,
+    gemini_status: Option<GeminiHeaderStatus>,
+) -> HeaderStatusDisplay {
+    if provider != ProviderKind::Gemini {
+        return HeaderStatusDisplay {
+            primary: updated_text(state, locale, refresh_feedback),
+            tone: HeaderStatusTone::Muted,
+            secondary: None,
+        };
+    }
+    let status = gemini_status.unwrap_or(GeminiHeaderStatus {
+        presence: GeminiHostPresence::Offline,
+        last_updated_at: None,
+    });
+    let time = state
+        .snapshot
+        .as_ref()
+        .map(|snapshot| snapshot.fetched_at)
+        .or(status.last_updated_at)
+        .and_then(format_local_hhmm);
+    match status.presence {
+        GeminiHostPresence::Online => match time {
+            Some(time) => HeaderStatusDisplay {
+                primary: locale.text("Online", "在线").to_owned(),
+                tone: HeaderStatusTone::Online,
+                secondary: Some(time),
+            },
+            None => HeaderStatusDisplay {
+                primary: locale.text("Syncing", "同步中").to_owned(),
+                tone: HeaderStatusTone::Online,
+                secondary: None,
+            },
+        },
+        GeminiHostPresence::Starting => HeaderStatusDisplay {
+            primary: locale.text("Syncing", "同步中").to_owned(),
+            tone: HeaderStatusTone::Online,
+            secondary: time,
+        },
+        GeminiHostPresence::Offline => HeaderStatusDisplay {
+            primary: locale.text("Offline", "离线").to_owned(),
+            tone: HeaderStatusTone::Offline,
+            secondary: time,
+        },
+    }
 }
 
 fn claude_reset_hint(window: &QuotaWindow, now: i64, locale: Locale) -> String {
@@ -632,5 +698,97 @@ mod tests {
             assert_eq!(en.weekly.percent, Some(100));
             assert_eq!(en.weekly.reset_hint, "Unused");
         }
+    }
+
+    #[test]
+    fn header_status_uses_red_green_presence_in_gemini_and_preserves_codex() {
+        let fetched = Local.with_ymd_and_hms(2026, 11, 30, 17, 30, 0).single().unwrap().timestamp();
+        let mut live = display(true, true);
+        live.snapshot.as_mut().unwrap().fetched_at = fetched;
+
+        // Codex keeps original muted `更新 17:30` / `刷新中…`.
+        let codex = header_status_display(ProviderKind::Codex, &live, Locale::Chinese, false, None);
+        assert_eq!(codex.primary, "更新 17:30");
+        assert_eq!(codex.tone, HeaderStatusTone::Muted);
+        assert_eq!(codex.secondary, None);
+
+        let codex_refreshing =
+            header_status_display(ProviderKind::Codex, &live, Locale::Chinese, true, None);
+        assert_eq!(codex_refreshing.primary, "刷新中…");
+        assert_eq!(codex_refreshing.tone, HeaderStatusTone::Muted);
+
+        // Gemini online with snapshot shows green `在线` + muted `17:30`.
+        let online_zh = header_status_display(
+            ProviderKind::Gemini,
+            &live,
+            Locale::Chinese,
+            false,
+            Some(GeminiHeaderStatus {
+                presence: GeminiHostPresence::Online,
+                last_updated_at: Some(fetched),
+            }),
+        );
+        assert_eq!(online_zh.primary, "在线");
+        assert_eq!(online_zh.tone, HeaderStatusTone::Online);
+        assert_eq!(online_zh.secondary.as_deref(), Some("17:30"));
+
+        let online_en = header_status_display(
+            ProviderKind::Gemini,
+            &live,
+            Locale::English,
+            false,
+            Some(GeminiHeaderStatus {
+                presence: GeminiHostPresence::Online,
+                last_updated_at: Some(fetched),
+            }),
+        );
+        assert_eq!(online_en.primary, "Online");
+        assert_eq!(online_en.tone, HeaderStatusTone::Online);
+        assert_eq!(online_en.secondary.as_deref(), Some("17:30"));
+
+        // Gemini online before first snapshot shows green `同步中` / `Syncing`.
+        let empty = DisplayState::loading(None);
+        let syncing = header_status_display(
+            ProviderKind::Gemini,
+            &empty,
+            Locale::Chinese,
+            false,
+            Some(GeminiHeaderStatus {
+                presence: GeminiHostPresence::Online,
+                last_updated_at: None,
+            }),
+        );
+        assert_eq!(syncing.primary, "同步中");
+        assert_eq!(syncing.tone, HeaderStatusTone::Online);
+        assert_eq!(syncing.secondary, None);
+
+        // Gemini offline retains last updated time when available, otherwise red `离线` only.
+        let offline_with_time = header_status_display(
+            ProviderKind::Gemini,
+            &empty,
+            Locale::Chinese,
+            false,
+            Some(GeminiHeaderStatus {
+                presence: GeminiHostPresence::Offline,
+                last_updated_at: Some(fetched),
+            }),
+        );
+        assert_eq!(offline_with_time.primary, "离线");
+        assert_eq!(offline_with_time.tone, HeaderStatusTone::Offline);
+        assert_eq!(offline_with_time.secondary.as_deref(), Some("17:30"));
+
+        let offline_no_time = header_status_display(
+            ProviderKind::Gemini,
+            &empty,
+            Locale::English,
+            false,
+            Some(GeminiHeaderStatus {
+                presence: GeminiHostPresence::Offline,
+                last_updated_at: None,
+            }),
+        );
+        assert_eq!(offline_no_time.primary, "Offline");
+        assert_eq!(offline_no_time.tone, HeaderStatusTone::Offline);
+        assert_eq!(offline_no_time.secondary, None);
     }
 }

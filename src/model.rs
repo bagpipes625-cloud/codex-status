@@ -261,6 +261,19 @@ pub enum RefreshState {
     Unavailable,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GeminiHostPresence {
+    Online,
+    Starting,
+    Offline,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GeminiHeaderStatus {
+    pub presence: GeminiHostPresence,
+    pub last_updated_at: Option<i64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct DisplayState {
     pub snapshot: Option<QuotaSnapshot>,

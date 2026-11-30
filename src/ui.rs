@@ -1,5 +1,5 @@
 use crate::history::UsageHistoryView;
-use crate::model::{DisplayState, ProviderKind, QuotaKind};
+use crate::model::{DisplayState, GeminiHeaderStatus, ProviderKind, QuotaKind};
 use crate::winutil::wide0;
 use std::mem::size_of;
 use windows::Win32::Foundation::{HWND, RECT};
@@ -49,6 +49,7 @@ pub struct CardInteraction {
 #[derive(Debug, Clone, Copy)]
 pub struct CardView<'a> {
     pub provider: ProviderKind,
+    pub gemini_status: Option<GeminiHeaderStatus>,
     pub reset: Option<&'a crate::reset::ResetPanel>,
     pub history: Option<&'a UsageHistoryView>,
     pub navigation: &'a HistoryNavigation,
@@ -150,6 +151,7 @@ pub fn paint_card(
 
         let painted = direct2d::paint(direct2d::PaintInput {
             provider: view.provider,
+            gemini_status: view.gemini_status,
             hwnd,
             pixel_size: (width, height),
             dpi,
@@ -198,6 +200,7 @@ pub fn prewarm_card_renderer(
         let _ = GetClientRect(hwnd, &mut client);
         direct2d::prewarm(direct2d::PaintInput {
             provider: view.provider,
+            gemini_status: view.gemini_status,
             hwnd,
             pixel_size: ((client.right - client.left).max(1), (client.bottom - client.top).max(1)),
             dpi: windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96),

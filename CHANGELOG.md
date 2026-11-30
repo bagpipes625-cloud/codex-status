@@ -2,6 +2,13 @@
 
 All notable changes to CodexStatus are documented here.
 
+## [0.6.26] - 2026-11-30
+
+- Restore and polish Gemini refresh button (`⟳`) rotation animation feedback: animate continuously while the built-in `agy` host is starting or awaiting a `/usage` quota update (stopping smoothly once `agy-quota.json` advances or the sync window expires), and give a brief 600 ms pulse animation when clicking refresh during the 30-second manual cooldown so clicks never feel unresponsive.
+- Replace the Gemini flyout top-right timestamp header with color-coded host presence: green `在线 HH:MM` (`Online HH:MM`, or green `同步中` / `Syncing` before the first frame) when the hosted `agy` process is healthy, and red `离线 HH:MM` (`Offline HH:MM`, retaining the last known update time when available) when stopped, uninstalled, exited, or unresponsive—implemented consistently with per-segment text measurement across both Direct2D and GDI renderers across light, dark, and high-contrast themes (Codex mode keeps its existing `更新 HH:MM` header unchanged).
+- Replace `std::process::Command` in `src/updater.rs` (`--apply-update` helper launch and post-update `--background` restart/recovery) with an explicit `CreateProcessW` hidden launcher (`STARTF_USESHOWWINDOW` + `SW_HIDE`, `CREATE_NO_WINDOW`, and `bInheritHandles = false`) to prevent transient console window flashes during self-update restarts.
+- Upgrade `/usage` panel close timing in `src/gemini/host.rs` to an event-aware smart `Esc` wait: poll `agy-quota.json` metadata mtime every ~200 ms (zero lock contention) after pressing Enter, dwell a natural random `1–3 s` once the quota file advances before sending `Esc`, and fall back cleanly at a randomized `8–12 s` cap under slow networks while remaining immediately cancellable on shutdown.
+
 ## [0.6.25] - 2026-11-30
 
 - Replace the ineffective 120-second `ResizePseudoConsole` keep-alive polling in the hidden ConPTY `agy.exe` host with an Orca conversation-activity-driven and manual built-in `/usage` refresh (`\x1b\x15` → randomized `50–150 ms` per-character `/usage` → `100–300 ms` delay → `\r` → `3–8 s` randomized dwell → `\x1b`, zero LLM tokens) that triggers `agy`'s native `doRefreshQuota` and updates `agy-quota.json` via `statusLine`, using a thread-safe mutex-guarded PTY stdin handle with in-flight coalescing and cancellation on shutdown.

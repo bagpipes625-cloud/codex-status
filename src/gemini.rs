@@ -1104,11 +1104,14 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(250));
         }
-        // Wait for the randomized 3–8 s panel dwell + trailing Esc to finish cleanly.
-        let close_deadline = Instant::now() + Duration::from_secs(10);
+        // Wait for the smart 1–3 s post-update dwell (or 8–12 s fallback) + trailing Esc to finish.
+        let update_detected_at = Instant::now();
+        let close_deadline = Instant::now() + Duration::from_secs(14);
         while host.is_usage_refresh_in_flight() && Instant::now() < close_deadline {
-            std::thread::sleep(Duration::from_millis(200));
+            std::thread::sleep(Duration::from_millis(100));
         }
+        let close_after_update_ms = update_detected_at.elapsed().as_millis();
+        println!("CONPTY_USAGE_CLOSE_AFTER_UPDATE_MS={close_after_update_ms}");
         assert!(
             !host.is_usage_refresh_in_flight(),
             "in-flight /usage + Esc sequence should complete before host stop"

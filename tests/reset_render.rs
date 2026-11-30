@@ -85,6 +85,7 @@ fn render_reset_credit_states() {
                 theme,
                 ui::CardView {
                     provider: codex_status::model::ProviderKind::Codex,
+                    gemini_status: None,
                     reset: Some(&panel),
                     history: None,
                     navigation: &ui::HistoryNavigation::default(),

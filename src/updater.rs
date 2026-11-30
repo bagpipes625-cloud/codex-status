@@ -2,14 +2,13 @@ use crate::winhttp::{ProxyMode, Request, Session, Timeouts, WinHttpError};
 use crate::winutil::wide0;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::mem::size_of;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
-use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_LOCK_VIOLATION,
@@ -24,10 +23,12 @@ use windows::Win32::Storage::FileSystem::{
     OPEN_EXISTING, REPLACEFILE_WRITE_THROUGH, ReplaceFileW,
 };
 use windows::Win32::System::Threading::{
-    CREATE_NO_WINDOW, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    CREATE_NO_WINDOW, CreateProcessW, GetExitCodeProcess, OpenProcess, PROCESS_CREATION_FLAGS,
+    PROCESS_INFORMATION, PROCESS_SYNCHRONIZE, STARTF_USESHOWWINDOW, STARTUPINFOW,
+    WaitForSingleObject,
 };
-use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
-use windows::core::{HRESULT, PCWSTR, w};
+use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW, SW_HIDE};
+use windows::core::{HRESULT, PCWSTR, PWSTR, w};
 
 const RELEASE_API: &str =
     "https://api.github.com/repos/bagpipes625-cloud/codex-status/releases/latest";
@@ -430,12 +431,9 @@ pub fn launch_staged_update(update: &StagedUpdate) -> Result<(), UpdateError> {
     let target = std::env::current_exe()?;
     let _directory_locks = lock_path_ancestors(&update.executable)?;
     let _verified_file = verify_staged_file(update)?;
-    Command::new(&update.executable)
-        .arg("--apply-update")
-        .arg(std::process::id().to_string())
-        .arg(target)
-        .creation_flags(CREATE_NO_WINDOW.0)
-        .spawn()?;
+    let pid = std::process::id().to_string();
+    let args = [OsStr::new("--apply-update"), OsStr::new(&pid), target.as_os_str()];
+    spawn_hidden_process(&update.executable, &args)?;
     Ok(())
 }
 
@@ -686,22 +684,127 @@ fn copy_to_new_file(source: &Path, destination: &Path) -> std::io::Result<()> {
     result.map(|_| ())
 }
 
+const HIDDEN_PROCESS_CREATION_FLAGS: PROCESS_CREATION_FLAGS = CREATE_NO_WINDOW;
+
+struct SpawnedProcess(HANDLE);
+
+impl SpawnedProcess {
+    fn try_exit_code(&self) -> io::Result<Option<u32>> {
+        let waited = unsafe { WaitForSingleObject(self.0, 0) };
+        if waited != WAIT_OBJECT_0 {
+            return Ok(None);
+        }
+        let mut code = 0_u32;
+        unsafe { GetExitCodeProcess(self.0, &mut code) }.map_err(io::Error::from)?;
+        Ok(Some(code))
+    }
+}
+
+impl Drop for SpawnedProcess {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() && !self.0.0.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+            self.0 = HANDLE::default();
+        }
+    }
+}
+
+fn build_hidden_startup_info() -> STARTUPINFOW {
+    STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        dwFlags: STARTF_USESHOWWINDOW,
+        wShowWindow: SW_HIDE.0 as u16,
+        ..Default::default()
+    }
+}
+
+fn append_quoted_windows_arg(buffer: &mut OsString, arg: &OsStr) {
+    let text = arg.to_string_lossy();
+    let needs_quotes =
+        text.is_empty() || text.chars().any(|ch| matches!(ch, ' ' | '\t' | '\n' | '\x0b' | '"'));
+    if !needs_quotes {
+        buffer.push(arg);
+        return;
+    }
+    buffer.push("\"");
+    let mut backslashes = 0usize;
+    for ch in text.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                buffer.push("\\");
+            }
+            buffer.push("\"");
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                buffer.push("\\");
+            }
+            backslashes = 0;
+            let mut utf8 = [0u8; 4];
+            buffer.push(ch.encode_utf8(&mut utf8));
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        buffer.push("\\");
+    }
+    buffer.push("\"");
+}
+
+fn build_hidden_command_line(program: &Path, args: &[&OsStr]) -> OsString {
+    let mut cmd = OsString::new();
+    append_quoted_windows_arg(&mut cmd, program.as_os_str());
+    for arg in args {
+        cmd.push(" ");
+        append_quoted_windows_arg(&mut cmd, arg);
+    }
+    cmd
+}
+
+/// Spawns an update helper or restarted executable completely windowless:
+/// explicit `STARTF_USESHOWWINDOW + SW_HIDE`, `CREATE_NO_WINDOW`, and zero handle inheritance.
+fn spawn_hidden_process(program: &Path, args: &[&OsStr]) -> io::Result<SpawnedProcess> {
+    let app_wide = wide0(program.as_os_str());
+    let mut cmd_wide = wide0(build_hidden_command_line(program, args));
+    let startup_info = build_hidden_startup_info();
+    let mut proc_info = PROCESS_INFORMATION::default();
+    unsafe {
+        CreateProcessW(
+            PCWSTR(app_wide.as_ptr()),
+            Some(PWSTR(cmd_wide.as_mut_ptr())),
+            None,
+            None,
+            false,
+            HIDDEN_PROCESS_CREATION_FLAGS,
+            None,
+            PCWSTR::null(),
+            &startup_info,
+            &mut proc_info,
+        )
+        .map_err(io::Error::from)?;
+        let _ = CloseHandle(proc_info.hThread);
+    }
+    Ok(SpawnedProcess(proc_info.hProcess))
+}
+
 fn launch_target(target: &Path) -> Result<(), std::io::Error> {
-    Command::new(target).arg("--background").creation_flags(CREATE_NO_WINDOW.0).spawn().map(|_| ())
+    spawn_hidden_process(target, &[OsStr::new("--background")]).map(|_| ())
 }
 
 fn launch_target_confirmed(target: &Path) -> Result<(), std::io::Error> {
-    let mut child =
-        Command::new(target).arg("--background").creation_flags(CREATE_NO_WINDOW.0).spawn()?;
-    confirm_child_startup(&mut child, UPDATE_STARTUP_CONFIRMATION)
+    let child = spawn_hidden_process(target, &[OsStr::new("--background")])?;
+    confirm_child_startup(&child, UPDATE_STARTUP_CONFIRMATION)
 }
 
-fn confirm_child_startup(child: &mut std::process::Child, duration: Duration) -> io::Result<()> {
+fn confirm_child_startup(child: &SpawnedProcess, duration: Duration) -> io::Result<()> {
     let deadline = Instant::now() + duration;
     loop {
-        if let Some(status) = child.try_wait()? {
+        if let Some(code) = child.try_exit_code()? {
             return Err(io::Error::other(format!(
-                "updated process exited during startup ({status})"
+                "updated process exited during startup (exit code {code})"
             )));
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -775,6 +878,8 @@ fn sha256_hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
@@ -936,12 +1041,37 @@ mod tests {
 
     #[test]
     fn update_startup_confirmation_rejects_an_early_exit() {
-        let mut child = Command::new("cmd")
-            .args(["/D", "/C", "exit", "7"])
-            .creation_flags(CREATE_NO_WINDOW.0)
-            .spawn()
-            .unwrap();
-        assert!(confirm_child_startup(&mut child, Duration::from_secs(1)).is_err());
+        let cmd_exe = std::env::var_os("ComSpec")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+        let child = spawn_hidden_process(
+            &cmd_exe,
+            &[OsStr::new("/D"), OsStr::new("/C"), OsStr::new("exit"), OsStr::new("7")],
+        )
+        .unwrap();
+        assert!(confirm_child_startup(&child, Duration::from_secs(1)).is_err());
+    }
+
+    #[test]
+    fn hidden_process_launch_sets_sw_hide_and_create_no_window() {
+        let startup = build_hidden_startup_info();
+        assert_eq!(startup.cb, size_of::<STARTUPINFOW>() as u32);
+        assert_eq!(startup.dwFlags, STARTF_USESHOWWINDOW);
+        assert_eq!(startup.wShowWindow, SW_HIDE.0 as u16);
+        assert_eq!(HIDDEN_PROCESS_CREATION_FLAGS, CREATE_NO_WINDOW);
+
+        let cmd = build_hidden_command_line(
+            Path::new(r"C:\Program Files\CodexStatus\CodexStatus.exe"),
+            &[
+                OsStr::new("--apply-update"),
+                OsStr::new("1234"),
+                OsStr::new(r"C:\My App\target.exe"),
+            ],
+        );
+        assert_eq!(
+            cmd.to_string_lossy(),
+            r#""C:\Program Files\CodexStatus\CodexStatus.exe" --apply-update 1234 "C:\My App\target.exe""#
+        );
     }
 
     #[test]
@@ -1017,6 +1147,7 @@ mod tests {
             .args(["/D", "/C", "mklink", "/J"])
             .arg(&app_link)
             .arg(&outside)
+            .creation_flags(CREATE_NO_WINDOW.0)
             .output()
             .unwrap();
         assert!(
