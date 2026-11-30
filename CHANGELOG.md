@@ -2,6 +2,13 @@
 
 All notable changes to CodexStatus are documented here.
 
+## [0.6.32] - 2026-11-30
+
+- Add a standalone Direct2D (with GDI fallback) `Settings…` (`设置…`) window (`src/ui/settings_layout.rs`, `src/ui/direct2d/settings_window.rs`, `src/app/settings_window.rs`) hosting provider switching, refresh controls, built-in `agy` service management, appearance/theme, interface language (`Auto` / `中文` / `English`), low-quota alert threshold, tray primary quota display, Start with Windows, and manual update check, with full light/dark/high-contrast and Per-Monitor DPI v2 support.
+- Simplify the tray right-click menu (`src/app/menu.rs`) into a flat 7-item top-level menu (`Codex`, `Gemini`, `Refresh now`, `Open usage page`, `Settings…`, `Check for updates`, `Exit`) with zero submenus.
+- Consolidate `Refresh on Open` (`展开面板刷新`) in the settings window into a single-step 5-way capsule (`Off` / `1m` / `5m` / `10m` / `15m`) while preserving the previously configured interval when toggled off.
+- Harden settings window lifecycle and messaging: release `StateBorrow` before invoking `DefWindowProcW` and forward system/modal messages (`WM_NCLBUTTONDOWN`, `WM_SYSCOMMAND`, `WM_SYSKEYDOWN`, `WM_SYSCHAR`) without holding state borrows; handle `WM_DPICHANGED` statelessly with monitor work-area clamping; cache `startup_enabled` across `WM_PAINT` and refresh on open/activate/toggle; add a 3.5 s auto-dismiss timer for transient footer feedback synced with update checks and built-in `agy` startup results; sync settings window state when `reset_panel.busy` changes; and update user-facing `agy` error/balloon messages to point to `Settings…` (`设置…`).
+
 ## [0.6.31] - 2026-11-30
 
 - Filter out empty and relative `PATH` segments (`is_absolute()`) in Codex executable discovery (`src/app_server.rs`) so `codex.exe` / `codex.cmd` / `node.exe` are never resolved from the current working directory, matching `resolve_agy_binary`.
