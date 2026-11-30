@@ -35,6 +35,7 @@ pub struct Settings {
     pub onboarding_shown: bool,
     pub last_alert_reset: Option<i64>,
     pub last_alert_reset_gemini: Option<i64>,
+    pub gemini_host_enabled: bool,
 }
 
 impl Default for Settings {
@@ -49,6 +50,7 @@ impl Default for Settings {
             onboarding_shown: false,
             last_alert_reset: None,
             last_alert_reset_gemini: None,
+            gemini_host_enabled: true,
         }
     }
 }
@@ -163,6 +165,18 @@ impl AppStore {
         self.updates_directory.clone()
     }
 
+    pub fn gemini_quota_path(&self) -> PathBuf {
+        self.directory.join("agy-quota.json")
+    }
+
+    pub fn gemini_workspace_dir(&self) -> PathBuf {
+        self.directory.join("agy-workspace")
+    }
+
+    pub fn gemini_settings_path(&self) -> PathBuf {
+        self.directory.join("agy-statusline-settings.json")
+    }
+
     pub fn append_tray_error(&self, entry: &str) -> io::Result<()> {
         fs::create_dir_all(&self.directory)?;
         let path = self.directory.join("tray-errors.log");
@@ -206,16 +220,23 @@ impl AppStore {
 }
 
 fn is_state_temporary_name(name: &str) -> bool {
-    ["settings.tmp-", "snapshot.tmp-", "usage-history.tmp-", "reset-attempt.tmp-"]
-        .into_iter()
-        .find_map(|prefix| name.strip_prefix(prefix))
-        .is_some_and(|suffix| {
-            let part_count = suffix.split('-').count();
-            matches!(part_count, 2 | 3)
-                && suffix
-                    .split('-')
-                    .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
-        })
+    [
+        "settings.tmp-",
+        "snapshot.tmp-",
+        "usage-history.tmp-",
+        "reset-attempt.tmp-",
+        "agy-quota.tmp-",
+        "agy-statusline-settings.tmp-",
+    ]
+    .into_iter()
+    .find_map(|prefix| name.strip_prefix(prefix))
+    .is_some_and(|suffix| {
+        let part_count = suffix.split('-').count();
+        matches!(part_count, 2 | 3)
+            && suffix
+                .split('-')
+                .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+    })
 }
 
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path, limit: u64) -> Option<T> {
@@ -226,7 +247,7 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &Path, limit: u64) -> Option<T>
     serde_json::from_slice(&bytes).ok()
 }
 
-fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -329,6 +350,7 @@ mod tests {
         assert_eq!(settings.display_quota, QuotaKind::FiveHour);
         assert_eq!(settings.last_alert_reset_for(ProviderKind::Codex), Some(1_700_000_000));
         assert_eq!(settings.last_alert_reset_for(ProviderKind::Gemini), None);
+        assert!(settings.gemini_host_enabled);
     }
 
     #[test]

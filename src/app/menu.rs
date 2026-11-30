@@ -19,6 +19,8 @@ const CMD_PROVIDER_CODEX: u32 = 102;
 const CMD_PROVIDER_GEMINI: u32 = 103;
 const CMD_DISPLAY_FIVE_HOUR: u32 = 105;
 const CMD_DISPLAY_WEEKLY: u32 = 106;
+const CMD_GEMINI_HOST_TOGGLE: u32 = 107;
+const CMD_GEMINI_HOST_RESTART: u32 = 108;
 const CMD_INTERVAL_1: u32 = 111;
 const CMD_INTERVAL_5: u32 = 115;
 const CMD_INTERVAL_15: u32 = 125;
@@ -54,6 +56,28 @@ impl Drop for MenuHandle {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProviderMenuOptions {
+    show_refresh_intervals: bool,
+    show_gemini_host_controls: bool,
+    gemini_host_restart_enabled: bool,
+}
+
+fn provider_menu_options(provider: ProviderKind, gemini_host_running: bool) -> ProviderMenuOptions {
+    match provider {
+        ProviderKind::Codex => ProviderMenuOptions {
+            show_refresh_intervals: true,
+            show_gemini_host_controls: false,
+            gemini_host_restart_enabled: false,
+        },
+        ProviderKind::Gemini => ProviderMenuOptions {
+            show_refresh_intervals: false,
+            show_gemini_host_controls: true,
+            gemini_host_restart_enabled: gemini_host_running,
+        },
+    }
+}
+
 pub(super) unsafe fn show_context_menu(state_ptr: *mut AppState) {
     // TrackPopupMenu runs a nested message loop, so no AppState reference may live
     // across it. Build first, then reacquire the state only after the menu closes.
@@ -61,7 +85,7 @@ pub(super) unsafe fn show_context_menu(state_ptr: *mut AppState) {
         let Some(_state_borrow) = StateBorrow::acquire(state_ptr) else {
             return;
         };
-        let state = unsafe { &*state_ptr };
+        let state = unsafe { &mut *state_ptr };
         let Ok(menu) = state.build_menu() else {
             return;
         };
@@ -93,10 +117,12 @@ pub(super) unsafe fn show_context_menu(state_ptr: *mut AppState) {
 }
 
 impl AppState {
-    fn build_menu(&self) -> windows::core::Result<HMENU> {
+    fn build_menu(&mut self) -> windows::core::Result<HMENU> {
         let owned_menu = MenuHandle(unsafe { CreatePopupMenu()? });
         let menu = owned_menu.0;
         let startup_enabled = startup::is_enabled();
+        let gemini_host_running = self.gemini_host_running();
+        let options = provider_menu_options(self.settings.provider, gemini_host_running);
         unsafe {
             let allow_provider_switch = !self.reset_panel.busy;
             append_item(
@@ -120,6 +146,22 @@ impl AppState {
                 ProviderKind::Gemini => self.locale.text("Open Gemini usage", "打开 Gemini 用量页"),
             };
             append(menu, CMD_USAGE, usage_label, false)?;
+            if options.show_gemini_host_controls {
+                separator(menu)?;
+                let toggle_label = if gemini_host_running {
+                    self.locale.text("Stop built-in agy", "停止内置 agy")
+                } else {
+                    self.locale.text("Start built-in agy", "启动内置 agy")
+                };
+                append(menu, CMD_GEMINI_HOST_TOGGLE, toggle_label, false)?;
+                append_item(
+                    menu,
+                    CMD_GEMINI_HOST_RESTART,
+                    self.locale.text("Restart built-in agy", "重启内置 agy"),
+                    false,
+                    options.gemini_host_restart_enabled,
+                )?;
+            }
             separator(menu)?;
             if quota_switching_available(&self.active_slot().display) {
                 append(
@@ -138,25 +180,27 @@ impl AppState {
             }
 
             let refresh_sub = MenuHandle(CreatePopupMenu()?);
-            append(
-                refresh_sub.0,
-                CMD_INTERVAL_1,
-                self.locale.text("Refresh every 1 minute", "每 1 分钟刷新"),
-                self.settings.refresh_minutes == 1,
-            )?;
-            append(
-                refresh_sub.0,
-                CMD_INTERVAL_5,
-                self.locale.text("Refresh every 5 minutes", "每 5 分钟刷新"),
-                self.settings.refresh_minutes == 5,
-            )?;
-            append(
-                refresh_sub.0,
-                CMD_INTERVAL_15,
-                self.locale.text("Refresh every 15 minutes", "每 15 分钟刷新"),
-                self.settings.refresh_minutes == 15,
-            )?;
-            separator(refresh_sub.0)?;
+            if options.show_refresh_intervals {
+                append(
+                    refresh_sub.0,
+                    CMD_INTERVAL_1,
+                    self.locale.text("Refresh every 1 minute", "每 1 分钟刷新"),
+                    self.settings.refresh_minutes == 1,
+                )?;
+                append(
+                    refresh_sub.0,
+                    CMD_INTERVAL_5,
+                    self.locale.text("Refresh every 5 minutes", "每 5 分钟刷新"),
+                    self.settings.refresh_minutes == 5,
+                )?;
+                append(
+                    refresh_sub.0,
+                    CMD_INTERVAL_15,
+                    self.locale.text("Refresh every 15 minutes", "每 15 分钟刷新"),
+                    self.settings.refresh_minutes == 15,
+                )?;
+                separator(refresh_sub.0)?;
+            }
             append(
                 refresh_sub.0,
                 CMD_ALERT_OFF,
@@ -176,7 +220,12 @@ impl AppState {
                     self.settings.alert_threshold == Some(threshold),
                 )?;
             }
-            append_submenu(menu, refresh_sub, self.locale.text("Refresh & alerts", "刷新与提醒"))?;
+            let refresh_sub_label = if options.show_refresh_intervals {
+                self.locale.text("Refresh & alerts", "刷新与提醒")
+            } else {
+                self.locale.text("Low-quota alerts", "低额度提醒")
+            };
+            append_submenu(menu, refresh_sub, refresh_sub_label)?;
 
             let system_sub = MenuHandle(CreatePopupMenu()?);
             append(
@@ -244,6 +293,10 @@ impl AppState {
         unsafe {
             let _ = InvalidateRect(Some(self.flyout), None, false);
         }
+        if next == ProviderKind::Gemini {
+            self.refresh_gemini_local(false);
+            return;
+        }
         let stale = self.active_slot().display.snapshot.as_ref().is_none_or(|snapshot| {
             let max_age = i64::from(self.settings.refresh_minutes).saturating_mul(60);
             Utc::now().timestamp().saturating_sub(snapshot.fetched_at) >= max_age
@@ -259,6 +312,8 @@ impl AppState {
                 0 => {}
                 CMD_PROVIDER_CODEX => self.switch_provider(ProviderKind::Codex),
                 CMD_PROVIDER_GEMINI => self.switch_provider(ProviderKind::Gemini),
+                CMD_GEMINI_HOST_TOGGLE => self.toggle_gemini_host(),
+                CMD_GEMINI_HOST_RESTART => self.restart_gemini_host(),
                 CMD_REFRESH => {
                     self.start_refresh(true);
                     self.prefetch_other_provider(true);
@@ -403,4 +458,27 @@ unsafe fn append_submenu(
 
 unsafe fn separator(menu: HMENU) -> windows::core::Result<()> {
     unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hides_refresh_intervals_and_shows_host_controls_in_gemini_mode() {
+        let codex = provider_menu_options(ProviderKind::Codex, true);
+        assert!(codex.show_refresh_intervals);
+        assert!(!codex.show_gemini_host_controls);
+        assert!(!codex.gemini_host_restart_enabled);
+
+        let gemini_running = provider_menu_options(ProviderKind::Gemini, true);
+        assert!(!gemini_running.show_refresh_intervals);
+        assert!(gemini_running.show_gemini_host_controls);
+        assert!(gemini_running.gemini_host_restart_enabled);
+
+        let gemini_stopped = provider_menu_options(ProviderKind::Gemini, false);
+        assert!(!gemini_stopped.show_refresh_intervals);
+        assert!(gemini_stopped.show_gemini_host_controls);
+        assert!(!gemini_stopped.gemini_host_restart_enabled);
+    }
 }

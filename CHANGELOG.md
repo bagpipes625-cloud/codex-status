@@ -2,6 +2,12 @@
 
 All notable changes to CodexStatus are documented here.
 
+## [Unreleased]
+
+- Replace headless `agy -p /usage` polling and legacy local `language_server` discovery with a hidden Windows ConPTY host (`agy.exe --settings <temp_settings.json>`) plus an official `statusLine` command bridge (`--statusline-bridge <output_path>`), leaving global `~/.gemini/antigravity-cli/settings.json` untouched.
+- Hash `email` to `gemini:<sha256>` before atomic disk writes in `--statusline-bridge`, throttle unchanged writes to 30 seconds, attach a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` `JobObject` for clean process-tree teardown on exit, and switch `gemini::fetch` to pure local read-only file reads with 15-minute staleness detection.
+- Hide the Codex 1/5/15-minute refresh interval submenu items when viewing `Gemini` mode, add tray menu controls to start, stop, and restart the built-in `agy` host (persisted via `geminiHostEnabled`), and remove periodic remote Gemini polling/prefetching.
+
 ## [0.6.21] - 2026-11-27
 
 - Fix unused weekly quota window classification across Codex and Claude/Gemini snapshots and decouple reset-details formatting from the wall clock for deterministic rendering and tests.

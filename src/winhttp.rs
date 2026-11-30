@@ -351,15 +351,6 @@ fn has_ascii_token(lower: &str, tokens: &[&str]) -> bool {
     lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|part| tokens.contains(&part))
 }
 
-/// Returns true when an error message signals rate limiting (HTTP 429 or quota throttling).
-pub fn is_rate_limit_message(message: &str) -> bool {
-    let lower = message.to_ascii_lowercase();
-    has_ascii_token(&lower, &["429"])
-        || ["rate limit", "rate-limit", "too many requests", "resource_exhausted"]
-            .iter()
-            .any(|needle| lower.contains(needle))
-}
-
 /// Returns true when an error message signals an auth/rate-limit block (401/403/429) that should
 /// suppress fallback HTTP requests. Intentionally avoids matching generic `"rate limit"` phrases.
 pub fn is_blocked_http_message(message: &str) -> bool {
@@ -467,12 +458,7 @@ mod tests {
     }
 
     #[test]
-    fn classifies_rate_limit_and_blocked_http_messages_distinctly() {
-        assert!(is_rate_limit_message("HTTP 429 Too Many Requests"));
-        assert!(is_rate_limit_message("RESOURCE_EXHAUSTED"));
-        assert!(is_rate_limit_message("error: rate-limit exceeded"));
-        assert!(!is_rate_limit_message("connection timed out"));
-
+    fn classifies_blocked_http_messages() {
         assert!(is_blocked_http_message("401 Unauthorized"));
         assert!(is_blocked_http_message("403 Forbidden"));
         assert!(is_blocked_http_message("HTTP 429"));

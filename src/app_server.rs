@@ -244,8 +244,6 @@ fn with_session_observed<T>(
         |error| match error {
             ProcessError::Spawn(source) => AppServerError::Spawn(source),
             ProcessError::Isolation(message) => AppServerError::ProcessIsolation(message),
-            ProcessError::Timeout => AppServerError::Timeout,
-            ProcessError::Wait(source) => AppServerError::Io(source),
         },
     )?;
     let stdout = isolated.child.stdout.take().ok_or(AppServerError::Closed)?;
