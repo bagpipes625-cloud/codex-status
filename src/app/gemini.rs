@@ -65,6 +65,18 @@ pub(super) fn gemini_refresh_animation_active(
     host_starting || pending_sync || pulse_until.is_some_and(|until| now < until)
 }
 
+pub(super) fn apply_gemini_auto_refresh_toggle(
+    enabled: bool,
+    scheduler: &mut crate::gemini::ActivityRefreshScheduler,
+    current_activity: Option<std::time::SystemTime>,
+) {
+    if enabled {
+        scheduler.sync_activity_baseline(current_activity);
+    } else {
+        scheduler.clear_pending_activity();
+    }
+}
+
 fn drop_session_off_thread(session: crate::gemini::host::HostedAgy) {
     let _ = thread::Builder::new()
         .name("codex-status-agy-stop".to_owned())
@@ -173,6 +185,7 @@ impl AppState {
         self.gemini_cooldown_pulse_until = None;
         self.stop_gemini_fast_sync();
         self.gemini_scheduler.reset();
+        self.slot_mut(ProviderKind::Gemini).last_refresh_attempt = None;
         self.sync_gemini_refresh_animation();
         if let Some(session) = self.gemini_host.as_mut().and_then(|h| h.take_session()) {
             drop_session_off_thread(session);
@@ -273,6 +286,7 @@ impl AppState {
             .and_then(|host| host.trigger_usage_refresh().ok())
             .unwrap_or(false);
         if dispatched {
+            self.slot_mut(ProviderKind::Gemini).last_refresh_attempt = Some(now);
             let newly_unresponsive = self.gemini_scheduler.record_refresh_triggered(now, baseline);
             self.gemini_cooldown_pulse_until = None;
             self.start_gemini_fast_sync();
@@ -304,27 +318,31 @@ impl AppState {
         let next = !self.settings.gemini_auto_refresh_enabled;
         self.settings.gemini_auto_refresh_enabled = next;
         self.persist_settings();
-        if next {
-            self.gemini_scheduler
-                .sync_activity_baseline(crate::gemini::detect_agy_activity_mtime());
-        } else {
-            self.gemini_scheduler.clear_pending_activity();
-        }
+        let current_activity = if next { crate::gemini::detect_agy_activity_mtime() } else { None };
+        apply_gemini_auto_refresh_toggle(next, &mut self.gemini_scheduler, current_activity);
     }
 
     pub(super) fn trigger_gemini_expand_refresh_if_ready(&mut self) {
         if self.settings.provider != ProviderKind::Gemini
             || !self.gemini_host_running()
             || self.gemini_scheduler.has_pending_sync()
+            || self.gemini_scheduler.is_unresponsive()
         {
             return;
         }
         let now = Instant::now();
         let updated_at = self.current_gemini_updated_at();
         self.gemini_scheduler.observe_quota_updated_at(updated_at);
-        if self.gemini_scheduler.can_trigger_manual_refresh(now) {
+        if !self.gemini_scheduler.is_unresponsive()
+            && self.gemini_scheduler.can_trigger_manual_refresh(now)
+        {
             self.trigger_gemini_usage_refresh();
         }
+    }
+
+    pub(super) fn observe_gemini_quota_for_expand(&mut self) {
+        let updated_at = self.current_gemini_updated_at();
+        self.gemini_scheduler.observe_quota_updated_at(updated_at);
     }
 
     fn notify_gemini_statusline_unresponsive(&self) {
@@ -352,6 +370,8 @@ impl AppState {
                     self.notify_gemini_statusline_unresponsive();
                 }
             }
+            self.gemini_scheduler
+                .sync_activity_baseline(crate::gemini::detect_agy_activity_mtime());
             self.stop_gemini_fast_sync();
         }
         self.sync_gemini_refresh_animation();
@@ -512,5 +532,34 @@ mod tests {
         assert_eq!(resolved.quota, snapshot.quota);
         assert_eq!(resolved.account_key, snapshot.account_key);
         assert_eq!(resolve_gemini_host_presence(true, false, true), GeminiHostPresence::Offline);
+    }
+
+    #[test]
+    fn toggle_gemini_auto_refresh_clears_pending_and_syncs_baseline_without_regression() {
+        let start = Instant::now();
+        let t0 = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let t1 = t0 + Duration::from_secs(60);
+        let t2 = t0 + Duration::from_secs(600);
+        let t3 = t0 + Duration::from_secs(900);
+
+        let mut sched = crate::gemini::ActivityRefreshScheduler::with_seed(91);
+        sched.on_host_started(start, 1_000, Some(t0));
+        sched.observe_quota_updated_at(Some(1_000));
+        assert!(sched.observe_activity(start + Duration::from_secs(10), Some(t1)));
+
+        // Disabling clears pending activity so it will not fire after cooldown.
+        apply_gemini_auto_refresh_toggle(false, &mut sched, None);
+        let after_cd = start + Duration::from_secs(1_000);
+        assert!(!sched.should_trigger_activity_refresh(after_cd));
+
+        // Re-enabling advances baseline to t2 without regressing if a later observation is older.
+        apply_gemini_auto_refresh_toggle(true, &mut sched, Some(t2));
+        assert!(!sched.observe_activity(after_cd + Duration::from_secs(1), Some(t2)));
+        apply_gemini_auto_refresh_toggle(true, &mut sched, Some(t1));
+        assert!(!sched.observe_activity(after_cd + Duration::from_secs(2), Some(t2)));
+
+        // Newer activity after re-enabling schedules normally.
+        assert!(sched.observe_activity(after_cd + Duration::from_secs(3), Some(t3)));
+        assert!(sched.should_trigger_activity_refresh(after_cd + Duration::from_secs(60)));
     }
 }

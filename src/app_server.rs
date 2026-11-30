@@ -711,7 +711,7 @@ fn resolve_commands_from(
     let mut commands = Vec::new();
     // Public native installs are preferred. Store package internals can appear on PATH while
     // denying CreateProcess to unpackaged apps, so those candidates are tried last.
-    for directory in directories {
+    for directory in directories.iter().filter(|directory| directory.is_absolute()) {
         let executable = directory.join("codex.exe");
         if executable.is_file()
             && !executable.to_string_lossy().to_ascii_lowercase().contains("\\windowsapps\\")
@@ -727,7 +727,7 @@ fn resolve_commands_from(
             commands.push(CommandSpec { program: executable.clone(), args: Vec::new() });
         }
     }
-    for directory in directories {
+    for directory in directories.iter().filter(|directory| directory.is_absolute()) {
         let wrapper = directory.join("codex.cmd");
         if wrapper.is_file() {
             if let Ok(command) = command_from_path(wrapper) {
@@ -735,7 +735,7 @@ fn resolve_commands_from(
             }
         }
     }
-    for directory in directories {
+    for directory in directories.iter().filter(|directory| directory.is_absolute()) {
         let executable = directory.join("codex.exe");
         if executable.is_file()
             && executable.to_string_lossy().to_ascii_lowercase().contains("\\windowsapps\\")
@@ -840,7 +840,11 @@ fn find_node() -> Option<PathBuf> {
 }
 
 fn path_directories() -> Vec<PathBuf> {
-    env::var_os("PATH").map(|path| env::split_paths(&path).collect()).unwrap_or_default()
+    env::var_os("PATH").map(|path| parse_path_directories(&path)).unwrap_or_default()
+}
+
+fn parse_path_directories(path: &OsStr) -> Vec<PathBuf> {
+    env::split_paths(path).filter(|directory| directory.is_absolute()).collect()
 }
 
 #[cfg(test)]
@@ -932,6 +936,39 @@ mod tests {
     fn rejects_unknown_wrapper() {
         let error = command_from_path(PathBuf::from(r"C:\tools\codex.ps1")).unwrap_err();
         assert!(matches!(error, AppServerError::UnsupportedWrapper(_)));
+    }
+
+    #[test]
+    fn ignores_empty_and_relative_path_segments() {
+        let directory = root("abs-path");
+        fs::create_dir_all(&directory).unwrap();
+        let abs_exe = directory.join("codex.exe");
+        fs::write(&abs_exe, "").unwrap();
+
+        // Empty segments (`;;`, trailing `;`) and relative entries must be filtered out so CWD
+        // executables cannot be resolved via PATH.
+        let raw_path =
+            std::ffi::OsString::from(format!(";;.;relative\\bin;{};", directory.display()));
+        let parsed = parse_path_directories(&raw_path);
+        assert_eq!(parsed, vec![directory.clone()]);
+
+        // Even if non-absolute entries are passed directly to `resolve_commands_from`, they are
+        // ignored and only absolute candidates are resolved.
+        let direct = vec![
+            PathBuf::new(),
+            PathBuf::from("."),
+            PathBuf::from("relative\\bin"),
+            directory.clone(),
+        ];
+        let commands = resolve_commands_from(&direct, &[]).unwrap();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].program, abs_exe);
+
+        let only_relative =
+            resolve_commands_from(&[PathBuf::new(), PathBuf::from("."), PathBuf::from("sub")], &[]);
+        assert!(matches!(only_relative, Err(AppServerError::CodexNotFound)));
+
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

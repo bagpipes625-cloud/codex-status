@@ -154,9 +154,9 @@ impl Drop for StateBorrow {
 
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
-    #[error("CodexStatus received unsupported command-line arguments")]
+    #[error("AgentStatus received unsupported command-line arguments")]
     InvalidArguments,
-    #[error("Windows could not initialize CodexStatus: {0}")]
+    #[error("Windows could not initialize AgentStatus: {0}")]
     Windows(#[from] windows::core::Error),
 }
 
@@ -214,6 +214,7 @@ struct ProviderSlot {
     refreshing: bool,
     refresh_pending: bool,
     last_prefetched: Option<Instant>,
+    last_refresh_attempt: Option<Instant>,
     reset_refresh: ResetRefreshState,
 }
 
@@ -229,6 +230,7 @@ impl Default for ProviderSlot {
             refreshing: false,
             refresh_pending: false,
             last_prefetched: None,
+            last_refresh_attempt: None,
             reset_refresh: ResetRefreshState::default(),
         }
     }
@@ -1179,6 +1181,7 @@ impl AppState {
         {
             let slot = self.active_slot_mut();
             slot.refreshing = true;
+            slot.last_refresh_attempt = Some(Instant::now());
             slot.display.error = None;
             if slot.display.snapshot.is_none() {
                 slot.display.refresh_state = RefreshState::Loading;
@@ -1212,6 +1215,7 @@ impl AppState {
             let slot = self.slot_mut(other);
             slot.refreshing = true;
             slot.last_prefetched = Some(now);
+            slot.last_refresh_attempt = Some(now);
         }
         if self.spawn_refresh_worker(other).is_err() {
             self.slot_mut(other).refreshing = false;
@@ -1373,6 +1377,7 @@ impl AppState {
                     let slot = self.slot_mut(outcome.provider);
                     slot.refresh_pending = false;
                     slot.refreshing = true;
+                    slot.last_refresh_attempt = Some(Instant::now());
                 }
                 if self.spawn_refresh_worker(outcome.provider).is_err() {
                     self.slot_mut(outcome.provider).refreshing = false;

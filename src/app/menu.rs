@@ -238,11 +238,12 @@ impl AppState {
                     ui::Locale::Chinese => format!("{mins} 分钟"),
                     _ => format!("{mins} min"),
                 };
-                append(
+                append_item(
                     expand_sub.0,
                     command,
                     &label,
                     self.settings.refresh_on_expand_interval_mins == mins,
+                    self.settings.refresh_on_expand_enabled,
                 )?;
             }
             append_submenu(

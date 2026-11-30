@@ -184,6 +184,11 @@ impl ActivityRefreshScheduler {
 
     /// Observes the latest per-session agy/Orca conversation activity timestamp.
     /// Returns `true` when new activity was detected and scheduled.
+    ///
+    /// Note: `last_seen_activity` is intentionally monotonic so WAL removal falling back to an
+    /// older transcript mtime never re-triggers. If the system clock is stepped significantly
+    /// backward, automatic activity detection stays quiet until file mtimes catch up or the
+    /// built-in agy host is restarted (`on_host_started` resets the baseline).
     pub fn observe_activity(&mut self, now: Instant, activity_mtime: Option<SystemTime>) -> bool {
         let Some(mtime) = activity_mtime else {
             return false;
@@ -219,7 +224,8 @@ impl ActivityRefreshScheduler {
     }
 
     pub fn should_trigger_activity_refresh(&self, now: Instant) -> bool {
-        self.is_tui_ready(now)
+        !self.is_unresponsive()
+            && self.is_tui_ready(now)
             && self.pending_due_at.is_some_and(|due| now >= due)
             && self.cooldown_until.is_none_or(|c| now >= c)
     }
@@ -312,6 +318,7 @@ impl ActivityRefreshScheduler {
 
     /// Advances the activity baseline to `current_activity` and clears any pending trigger so
     /// re-enabling auto-refresh does not immediately fire on stale activity from while disabled.
+    /// Monotonic like `observe_activity`; a large backward system clock jump clears on host restart.
     pub fn sync_activity_baseline(&mut self, current_activity: Option<SystemTime>) {
         self.pending_due_at = None;
         if let Some(mtime) = current_activity
@@ -861,5 +868,37 @@ mod tests {
         assert!(sched.should_trigger_activity_refresh(
             after_cd + Duration::from_secs(5 + ACTIVITY_BUFFER_MAX_SECS),
         ));
+    }
+
+    #[test]
+    fn unresponsive_suppresses_activity_refresh_but_still_allows_manual_refresh() {
+        let start = Instant::now();
+        let t0 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let t1 = t0 + Duration::from_secs(60);
+        let mut sched = ActivityRefreshScheduler::with_seed(55);
+        sched.on_host_started(start, 1_000, Some(t0));
+        sched.observe_quota_updated_at(Some(1_000));
+
+        // Drive scheduler into 3-strike unresponsive state.
+        let mut cursor = start + Duration::from_secs(MANUAL_REFRESH_MIN_COOLDOWN_SECS);
+        for _ in 0..3 {
+            sched.record_refresh_triggered(cursor, Some(1_000));
+            sched.record_sync_window_expired(Some(1_000));
+            cursor += Duration::from_secs(MANUAL_REFRESH_MIN_COOLDOWN_SECS);
+        }
+        assert!(sched.is_unresponsive());
+
+        // New activity arrives and cooldown + buffer elapse, but activity refresh stays suppressed.
+        assert!(sched.observe_activity(cursor, Some(t1)));
+        let after_cd =
+            cursor + Duration::from_secs(ACTIVITY_COOLDOWN_MAX_SECS + ACTIVITY_BUFFER_MAX_SECS);
+        assert!(!sched.should_trigger_activity_refresh(after_cd));
+        // Explicit manual refresh remains allowed after cooldown.
+        assert!(sched.can_trigger_manual_refresh(after_cd));
+
+        // Once quota advances, unresponsive clears and automatic refresh resumes.
+        sched.observe_quota_updated_at(Some(1_500));
+        assert!(!sched.is_unresponsive());
+        assert!(sched.should_trigger_activity_refresh(after_cd));
     }
 }

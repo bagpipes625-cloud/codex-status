@@ -59,7 +59,7 @@ pub enum UpdateError {
     TargetNotWritable,
     #[error("Updates are unavailable for this development channel")]
     UnsupportedChannel,
-    #[error("The running CodexStatus process did not exit in time")]
+    #[error("The running AgentStatus process did not exit in time")]
     ParentStillRunning,
     #[error("The update request exceeded its time limit")]
     RequestTimedOut,
@@ -534,8 +534,8 @@ fn show_update_recovery_error(
     restart_error: &std::io::Error,
 ) {
     let message = format!(
-        "CodexStatus could not finish the update or restart.\n\nUpdate: {update_error}\nRestart: \
-         {restart_error}\n\nPlease start CodexStatus manually from:\n{}",
+        "AgentStatus could not finish the update or restart.\n\nUpdate: {update_error}\nRestart: \
+         {restart_error}\n\nPlease start AgentStatus manually from:\n{}",
         target.display()
     );
     let message = wide0(message);
@@ -543,7 +543,7 @@ fn show_update_recovery_error(
         let _ = MessageBoxW(
             None,
             PCWSTR(message.as_ptr()),
-            w!("CodexStatus update failed"),
+            w!("AgentStatus update failed"),
             MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
         );
     }

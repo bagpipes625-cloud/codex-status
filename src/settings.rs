@@ -150,9 +150,14 @@ impl AppStore {
     }
 
     pub fn load_settings(&self) -> Settings {
-        let mut settings =
-            read_json::<Settings>(&self.directory.join("settings.json"), SMALL_STATE_LIMIT)
-                .unwrap_or_default();
+        let path = self.directory.join("settings.json");
+        let mut settings = match read_json::<Settings>(&path, SMALL_STATE_LIMIT) {
+            Some(settings) => settings,
+            None => {
+                backup_corrupt_settings(&path);
+                Settings::default()
+            }
+        };
         settings.normalize();
         settings
     }
@@ -249,6 +254,27 @@ fn is_state_temporary_name(name: &str) -> bool {
                 .split('-')
                 .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
     })
+}
+
+fn backup_corrupt_settings(path: &Path) {
+    let Ok(metadata) = fs::metadata(path) else {
+        return;
+    };
+    if !metadata.is_file() {
+        return;
+    }
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let mut backup = parent.join(format!("settings.corrupt-{ts}.json"));
+    if backup.exists() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        backup = parent.join(format!("settings.corrupt-{ts}-{nanos}.json"));
+    }
+    if fs::rename(path, &backup).is_err() {
+        let _ = fs::copy(path, &backup);
+    }
 }
 
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path, limit: u64) -> Option<T> {
@@ -453,6 +479,61 @@ mod tests {
             Settings { refresh_minutes: 15, alert_threshold: Some(20), ..Settings::default() };
         store.save_settings(&settings).unwrap();
         assert_eq!(store.load_settings(), settings);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn serializes_new_refresh_switches_with_exact_camel_case_keys_and_round_trips() {
+        let non_default = Settings {
+            gemini_auto_refresh_enabled: false,
+            refresh_on_expand_enabled: true,
+            refresh_on_expand_interval_mins: 5,
+            ..Settings::default()
+        };
+        let value = serde_json::to_value(&non_default).unwrap();
+        assert_eq!(value.get("geminiAutoRefreshEnabled"), Some(&serde_json::json!(false)));
+        assert_eq!(value.get("refreshOnExpandEnabled"), Some(&serde_json::json!(true)));
+        assert_eq!(value.get("refreshOnExpandIntervalMins"), Some(&serde_json::json!(5)));
+
+        let decoded: Settings = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded, non_default);
+    }
+
+    #[test]
+    fn corrupt_settings_file_is_backed_up_before_falling_back_to_defaults() {
+        let suffix = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let directory =
+            std::env::temp_dir().join(format!("codex-status-corrupt-settings-{suffix}"));
+        fs::create_dir_all(&directory).unwrap();
+        let store = AppStore::at(directory.clone());
+
+        // Missing file returns defaults without creating any backup.
+        assert_eq!(store.load_settings(), Settings::default());
+        let backups_before = fs::read_dir(&directory)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("settings.corrupt-"))
+            .count();
+        assert_eq!(backups_before, 0);
+
+        // Corrupt JSON is preserved verbatim in settings.corrupt-*.json and defaults are returned.
+        let raw_corrupt = r#"{"refreshMinutes":"not-a-number","theme":"dark"}"#;
+        fs::write(directory.join("settings.json"), raw_corrupt).unwrap();
+        assert_eq!(store.load_settings(), Settings::default());
+
+        let backups: Vec<PathBuf> = fs::read_dir(&directory)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
+                    name.starts_with("settings.corrupt-") && name.ends_with(".json")
+                })
+            })
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read_to_string(&backups[0]).unwrap(), raw_corrupt);
+
         fs::remove_dir_all(directory).unwrap();
     }
 

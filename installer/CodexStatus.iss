@@ -40,8 +40,12 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Source: "..\dist\CodexStatus.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
+[Tasks]
+Name: "autostart"; Description: "Start with Windows"; GroupDescription: "Additional options:"; Check: not IsUpgrade
+
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "CodexStatus"; ValueData: """{app}\{#AppExeName}"" --background"; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "CodexStatus"; ValueData: """{app}\{#AppExeName}"" --background"; Tasks: autostart; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "CodexStatus"; Flags: uninsdeletevalue
 
 [Icons]
 Name: "{group}\CodexStatus"; Filename: "{app}\{#AppExeName}"
@@ -49,3 +53,9 @@ Name: "{group}\Uninstall CodexStatus"; Filename: "{uninstallexe}"
 
 [Run]
 Filename: "{app}\{#AppExeName}"; Description: "Launch CodexStatus"; Flags: nowait postinstall skipifsilent
+
+[Code]
+function IsUpgrade(): Boolean;
+begin
+  Result := FileExists(ExpandConstant('{app}\{#AppExeName}'));
+end;
