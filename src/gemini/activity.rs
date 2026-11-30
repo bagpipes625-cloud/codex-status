@@ -304,6 +304,22 @@ impl ActivityRefreshScheduler {
     pub fn is_unresponsive(&self) -> bool {
         self.consecutive_unresponsive >= UNRESPONSIVE_LIMIT
     }
+
+    /// Drops any queued automatic activity refresh (e.g. when the user disables auto-refresh).
+    pub fn clear_pending_activity(&mut self) {
+        self.pending_due_at = None;
+    }
+
+    /// Advances the activity baseline to `current_activity` and clears any pending trigger so
+    /// re-enabling auto-refresh does not immediately fire on stale activity from while disabled.
+    pub fn sync_activity_baseline(&mut self, current_activity: Option<SystemTime>) {
+        self.pending_due_at = None;
+        if let Some(mtime) = current_activity
+            && self.last_seen_activity.is_none_or(|prev| mtime > prev)
+        {
+            self.last_seen_activity = Some(mtime);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -808,5 +824,42 @@ mod tests {
         assert!(sched.should_trigger_activity_refresh(due_check));
 
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn auto_refresh_toggle_off_clears_pending_and_toggle_on_syncs_baseline_without_false_trigger() {
+        let start = Instant::now();
+        let t0 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let t1 = t0 + Duration::from_secs(60);
+        let t2 = t0 + Duration::from_secs(600);
+        let t3 = t0 + Duration::from_secs(900);
+
+        let mut sched = ActivityRefreshScheduler::with_seed(77);
+        sched.on_host_started(start, 1_000, Some(t0));
+        sched.observe_quota_updated_at(Some(1_000));
+
+        // Activity arrives and queues a pending refresh.
+        assert!(sched.observe_activity(start + Duration::from_secs(10), Some(t1)));
+
+        // Disabling auto-refresh clears the queued pending trigger so it will never fire later.
+        sched.clear_pending_activity();
+        let after_cd =
+            start + Duration::from_secs(ACTIVITY_COOLDOWN_MAX_SECS + ACTIVITY_BUFFER_MAX_SECS + 10);
+        assert!(!sched.should_trigger_activity_refresh(after_cd));
+
+        // While disabled, new activity occurs at t2. Re-enabling syncs the baseline to t2.
+        sched.sync_activity_baseline(Some(t2));
+        // Observing t2 again right after re-enable must NOT trigger.
+        assert!(!sched.observe_activity(after_cd + Duration::from_secs(1), Some(t2)));
+        assert!(!sched.should_trigger_activity_refresh(after_cd + Duration::from_secs(60)));
+        // Even if WAL disappeared and detector fell back to t1 < t2, baseline must not regress.
+        sched.sync_activity_baseline(Some(t1));
+        assert!(!sched.observe_activity(after_cd + Duration::from_secs(2), Some(t2)));
+
+        // Genuine new activity t3 > t2 after re-enabling schedules normally.
+        assert!(sched.observe_activity(after_cd + Duration::from_secs(5), Some(t3)));
+        assert!(sched.should_trigger_activity_refresh(
+            after_cd + Duration::from_secs(5 + ACTIVITY_BUFFER_MAX_SECS),
+        ));
     }
 }

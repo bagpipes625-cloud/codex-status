@@ -284,7 +284,10 @@ impl AppState {
     }
 
     pub(super) fn poll_gemini_activity_refresh(&mut self) {
-        if self.settings.provider != ProviderKind::Gemini || !self.gemini_host_running() {
+        if !self.settings.gemini_auto_refresh_enabled
+            || self.settings.provider != ProviderKind::Gemini
+            || !self.gemini_host_running()
+        {
             return;
         }
         let now = Instant::now();
@@ -293,6 +296,33 @@ impl AppState {
         let activity_mtime = crate::gemini::detect_agy_activity_mtime();
         self.gemini_scheduler.observe_activity(now, activity_mtime);
         if self.gemini_scheduler.should_trigger_activity_refresh(now) {
+            self.trigger_gemini_usage_refresh();
+        }
+    }
+
+    pub(super) fn toggle_gemini_auto_refresh(&mut self) {
+        let next = !self.settings.gemini_auto_refresh_enabled;
+        self.settings.gemini_auto_refresh_enabled = next;
+        self.persist_settings();
+        if next {
+            self.gemini_scheduler
+                .sync_activity_baseline(crate::gemini::detect_agy_activity_mtime());
+        } else {
+            self.gemini_scheduler.clear_pending_activity();
+        }
+    }
+
+    pub(super) fn trigger_gemini_expand_refresh_if_ready(&mut self) {
+        if self.settings.provider != ProviderKind::Gemini
+            || !self.gemini_host_running()
+            || self.gemini_scheduler.has_pending_sync()
+        {
+            return;
+        }
+        let now = Instant::now();
+        let updated_at = self.current_gemini_updated_at();
+        self.gemini_scheduler.observe_quota_updated_at(updated_at);
+        if self.gemini_scheduler.can_trigger_manual_refresh(now) {
             self.trigger_gemini_usage_refresh();
         }
     }

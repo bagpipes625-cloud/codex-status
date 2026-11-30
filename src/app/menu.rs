@@ -21,8 +21,14 @@ const CMD_DISPLAY_FIVE_HOUR: u32 = 105;
 const CMD_DISPLAY_WEEKLY: u32 = 106;
 const CMD_GEMINI_HOST_TOGGLE: u32 = 107;
 const CMD_GEMINI_HOST_RESTART: u32 = 108;
+const CMD_GEMINI_AUTO_REFRESH: u32 = 109;
 const CMD_INTERVAL_1: u32 = 111;
 const CMD_INTERVAL_5: u32 = 115;
+const CMD_EXPAND_REFRESH_TOGGLE: u32 = 120;
+const CMD_EXPAND_INTERVAL_1: u32 = 121;
+const CMD_EXPAND_INTERVAL_5: u32 = 122;
+const CMD_EXPAND_INTERVAL_10: u32 = 123;
+const CMD_EXPAND_INTERVAL_15: u32 = 124;
 const CMD_INTERVAL_15: u32 = 125;
 const CMD_ALERT_OFF: u32 = 130;
 const CMD_ALERT_10: u32 = 131;
@@ -60,6 +66,7 @@ impl Drop for MenuHandle {
 struct ProviderMenuOptions {
     show_refresh_intervals: bool,
     show_gemini_host_controls: bool,
+    show_gemini_auto_refresh: bool,
     gemini_host_restart_enabled: bool,
 }
 
@@ -68,11 +75,13 @@ fn provider_menu_options(provider: ProviderKind, gemini_host_running: bool) -> P
         ProviderKind::Codex => ProviderMenuOptions {
             show_refresh_intervals: true,
             show_gemini_host_controls: false,
+            show_gemini_auto_refresh: false,
             gemini_host_restart_enabled: false,
         },
         ProviderKind::Gemini => ProviderMenuOptions {
             show_refresh_intervals: false,
             show_gemini_host_controls: true,
+            show_gemini_auto_refresh: true,
             gemini_host_restart_enabled: gemini_host_running,
         },
     }
@@ -202,6 +211,46 @@ impl AppState {
                 )?;
                 separator(refresh_sub.0)?;
             }
+            if options.show_gemini_auto_refresh {
+                append(
+                    refresh_sub.0,
+                    CMD_GEMINI_AUTO_REFRESH,
+                    self.locale
+                        .text("Gemini Auto-Refresh (Activity)", "Gemini 自动刷新（活动触发）"),
+                    self.settings.gemini_auto_refresh_enabled,
+                )?;
+            }
+            let expand_sub = MenuHandle(CreatePopupMenu()?);
+            append(
+                expand_sub.0,
+                CMD_EXPAND_REFRESH_TOGGLE,
+                self.locale.text("Enable Refresh on Open", "开启展开刷新"),
+                self.settings.refresh_on_expand_enabled,
+            )?;
+            separator(expand_sub.0)?;
+            for (command, mins) in [
+                (CMD_EXPAND_INTERVAL_1, 1_u32),
+                (CMD_EXPAND_INTERVAL_5, 5_u32),
+                (CMD_EXPAND_INTERVAL_10, 10_u32),
+                (CMD_EXPAND_INTERVAL_15, 15_u32),
+            ] {
+                let label = match self.locale {
+                    ui::Locale::Chinese => format!("{mins} 分钟"),
+                    _ => format!("{mins} min"),
+                };
+                append(
+                    expand_sub.0,
+                    command,
+                    &label,
+                    self.settings.refresh_on_expand_interval_mins == mins,
+                )?;
+            }
+            append_submenu(
+                refresh_sub.0,
+                expand_sub,
+                self.locale.text("Refresh on Open", "展开面板刷新"),
+            )?;
+            separator(refresh_sub.0)?;
             append(
                 refresh_sub.0,
                 CMD_ALERT_OFF,
@@ -221,12 +270,7 @@ impl AppState {
                     self.settings.alert_threshold == Some(threshold),
                 )?;
             }
-            let refresh_sub_label = if options.show_refresh_intervals {
-                self.locale.text("Refresh & alerts", "刷新与提醒")
-            } else {
-                self.locale.text("Low-quota alerts", "低额度提醒")
-            };
-            append_submenu(menu, refresh_sub, refresh_sub_label)?;
+            append_submenu(menu, refresh_sub, self.locale.text("Refresh & alerts", "刷新与提醒"))?;
 
             let system_sub = MenuHandle(CreatePopupMenu()?);
             append(
@@ -320,6 +364,24 @@ impl AppState {
                 CMD_PROVIDER_GEMINI => self.switch_provider(ProviderKind::Gemini),
                 CMD_GEMINI_HOST_TOGGLE => self.toggle_gemini_host(),
                 CMD_GEMINI_HOST_RESTART => self.restart_gemini_host(),
+                CMD_GEMINI_AUTO_REFRESH => self.toggle_gemini_auto_refresh(),
+                CMD_EXPAND_REFRESH_TOGGLE => {
+                    self.settings.refresh_on_expand_enabled =
+                        !self.settings.refresh_on_expand_enabled;
+                    self.persist_settings();
+                }
+                CMD_EXPAND_INTERVAL_1
+                | CMD_EXPAND_INTERVAL_5
+                | CMD_EXPAND_INTERVAL_10
+                | CMD_EXPAND_INTERVAL_15 => {
+                    self.settings.refresh_on_expand_interval_mins = match command {
+                        CMD_EXPAND_INTERVAL_1 => 1,
+                        CMD_EXPAND_INTERVAL_5 => 5,
+                        CMD_EXPAND_INTERVAL_15 => 15,
+                        _ => 10,
+                    };
+                    self.persist_settings();
+                }
                 CMD_REFRESH => {
                     self.start_refresh(true);
                     self.prefetch_other_provider(true);
@@ -475,16 +537,19 @@ mod tests {
         let codex = provider_menu_options(ProviderKind::Codex, true);
         assert!(codex.show_refresh_intervals);
         assert!(!codex.show_gemini_host_controls);
+        assert!(!codex.show_gemini_auto_refresh);
         assert!(!codex.gemini_host_restart_enabled);
 
         let gemini_running = provider_menu_options(ProviderKind::Gemini, true);
         assert!(!gemini_running.show_refresh_intervals);
         assert!(gemini_running.show_gemini_host_controls);
+        assert!(gemini_running.show_gemini_auto_refresh);
         assert!(gemini_running.gemini_host_restart_enabled);
 
         let gemini_stopped = provider_menu_options(ProviderKind::Gemini, false);
         assert!(!gemini_stopped.show_refresh_intervals);
         assert!(gemini_stopped.show_gemini_host_controls);
+        assert!(gemini_stopped.show_gemini_auto_refresh);
         assert!(!gemini_stopped.gemini_host_restart_enabled);
     }
 }

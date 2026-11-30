@@ -39,6 +39,9 @@ pub struct Settings {
     pub last_alert_reset: Option<i64>,
     pub last_alert_reset_gemini: Option<i64>,
     pub gemini_host_enabled: bool,
+    pub gemini_auto_refresh_enabled: bool,
+    pub refresh_on_expand_enabled: bool,
+    pub refresh_on_expand_interval_mins: u32,
 }
 
 impl Default for Settings {
@@ -54,6 +57,9 @@ impl Default for Settings {
             last_alert_reset: None,
             last_alert_reset_gemini: None,
             gemini_host_enabled: true,
+            gemini_auto_refresh_enabled: true,
+            refresh_on_expand_enabled: false,
+            refresh_on_expand_interval_mins: 10,
         }
     }
 }
@@ -85,6 +91,9 @@ impl Settings {
         }
         if !matches!(self.theme.as_str(), "system" | "light" | "dark") {
             self.theme = "system".to_owned();
+        }
+        if !matches!(self.refresh_on_expand_interval_mins, 1 | 5 | 10 | 15) {
+            self.refresh_on_expand_interval_mins = 10;
         }
     }
 }
@@ -388,10 +397,24 @@ mod tests {
             alert_threshold: Some(99),
             locale: "invalid".to_owned(),
             theme: "sepia".to_owned(),
+            refresh_on_expand_interval_mins: 7,
             ..Settings::default()
         };
         settings.normalize();
         assert_eq!(settings, Settings::default());
+        assert_eq!(settings.refresh_on_expand_interval_mins, 10);
+
+        for valid in [1, 5, 10, 15] {
+            let mut s = Settings { refresh_on_expand_interval_mins: valid, ..Settings::default() };
+            s.normalize();
+            assert_eq!(s.refresh_on_expand_interval_mins, valid);
+        }
+        for invalid in [0, 2, 3, 20, 60, u32::MAX] {
+            let mut s =
+                Settings { refresh_on_expand_interval_mins: invalid, ..Settings::default() };
+            s.normalize();
+            assert_eq!(s.refresh_on_expand_interval_mins, 10);
+        }
     }
 
     #[test]
@@ -407,6 +430,9 @@ mod tests {
         assert_eq!(settings.last_alert_reset_for(ProviderKind::Codex), Some(1_700_000_000));
         assert_eq!(settings.last_alert_reset_for(ProviderKind::Gemini), None);
         assert!(settings.gemini_host_enabled);
+        assert!(settings.gemini_auto_refresh_enabled);
+        assert!(!settings.refresh_on_expand_enabled);
+        assert_eq!(settings.refresh_on_expand_interval_mins, 10);
     }
 
     #[test]

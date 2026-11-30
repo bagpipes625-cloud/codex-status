@@ -85,6 +85,22 @@ pub(super) fn refresh_rotation_degrees(elapsed: Duration) -> f32 {
         * 360.0
 }
 
+pub(super) fn should_trigger_expand_refresh(
+    enabled: bool,
+    interval_mins: u32,
+    last_updated_at: Option<i64>,
+    now_unix: i64,
+) -> bool {
+    if !enabled {
+        return false;
+    }
+    let Some(last) = last_updated_at else {
+        return true;
+    };
+    let interval_secs = i64::from(interval_mins.max(1)).saturating_mul(60);
+    now_unix.saturating_sub(last) >= interval_secs
+}
+
 fn cursor_rect() -> RECT {
     let mut point = POINT::default();
     unsafe {
@@ -332,6 +348,7 @@ impl AppState {
     }
 
     pub(super) fn show_flyout(&mut self) {
+        let was_visible = unsafe { IsWindowVisible(self.flyout) }.as_bool();
         self.flyout_hidden_for_tray_activation = None;
         self.theme = ui::detect_theme(&self.settings.theme);
         ui::configure_flyout(self.flyout, self.theme);
@@ -339,10 +356,52 @@ impl AppState {
         if self.settings.provider == ProviderKind::Gemini {
             self.poll_gemini_local_file(false);
         }
+        if !was_visible {
+            self.maybe_trigger_expand_refresh();
+        }
         if self.is_active_refresh_animating(Instant::now())
             && self.refresh_animation_started.is_none()
         {
             self.start_refresh_animation();
+        }
+    }
+
+    fn maybe_trigger_expand_refresh(&mut self) {
+        let now_unix = Utc::now().timestamp();
+        match self.settings.provider {
+            ProviderKind::Gemini => {
+                let last_updated_at = self
+                    .slot(ProviderKind::Gemini)
+                    .display
+                    .snapshot
+                    .as_ref()
+                    .map(|s| s.fetched_at)
+                    .or(self.gemini_last_updated_at);
+                if should_trigger_expand_refresh(
+                    self.settings.refresh_on_expand_enabled,
+                    self.settings.refresh_on_expand_interval_mins,
+                    last_updated_at,
+                    now_unix,
+                ) {
+                    self.trigger_gemini_expand_refresh_if_ready();
+                }
+            }
+            ProviderKind::Codex => {
+                if self.active_slot().refreshing {
+                    return;
+                }
+                let last_updated_at =
+                    self.slot(ProviderKind::Codex).display.snapshot.as_ref().map(|s| s.fetched_at);
+                if should_trigger_expand_refresh(
+                    self.settings.refresh_on_expand_enabled,
+                    self.settings.refresh_on_expand_interval_mins,
+                    last_updated_at,
+                    now_unix,
+                ) {
+                    self.refresh_feedback = true;
+                    self.start_refresh(false);
+                }
+            }
         }
     }
 
@@ -482,5 +541,28 @@ mod tests {
         ] {
             assert!((refresh_rotation_degrees(elapsed) - expected).abs() < 0.001);
         }
+    }
+
+    #[test]
+    fn expand_refresh_trigger_respects_enabled_flag_intervals_and_missing_timestamp() {
+        let now = 1_796_000_000;
+
+        // Disabled -> never triggers, even with missing timestamp or very old data.
+        assert!(!should_trigger_expand_refresh(false, 1, None, now));
+        assert!(!should_trigger_expand_refresh(false, 1, Some(now - 3600), now));
+
+        // Enabled with missing historical timestamp -> triggers immediately.
+        assert!(should_trigger_expand_refresh(true, 10, None, now));
+
+        // All supported intervals (1, 5, 10, 15 min) respect exact boundary.
+        for mins in [1_u32, 5, 10, 15] {
+            let secs = i64::from(mins) * 60;
+            assert!(!should_trigger_expand_refresh(true, mins, Some(now - (secs - 1)), now));
+            assert!(should_trigger_expand_refresh(true, mins, Some(now - secs), now));
+            assert!(should_trigger_expand_refresh(true, mins, Some(now - (secs + 10)), now));
+        }
+
+        // Future timestamp (clock skew) does not trigger.
+        assert!(!should_trigger_expand_refresh(true, 1, Some(now + 120), now));
     }
 }
