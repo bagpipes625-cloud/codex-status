@@ -2,7 +2,7 @@
 
 All notable changes to CodexStatus are documented here.
 
-## [Unreleased]
+## [0.6.23] - 2026-11-30
 
 - Drive zero-network `statusLine` refreshes in the hidden ConPTY `agy` host via single alternating `ResizePseudoConsole` nudges (`120 <-> 121` cols) on a 120-second `TIMER_CARD` fallback, manual refresh, flyout open (>30s stale), and wake-from-sleep, with 3-strike unresponsive detection (no auto-restart storm) and separate `content_changed_at` vs `updated_at` timestamps in `agy-quota.json`.
 - Restrict the built-in `agy` host to `Gemini` mode only (stopping it asynchronously when switching to `Codex` and auto-starting when switching back to `Gemini` if enabled), move host startup/shutdown off the UI thread with generation-guarded concurrency control, attempt graceful Ctrl+C exit (up to 800 ms) before `JobObject` teardown, and tighten proxy injection to static Windows proxy settings plus `NO_PROXY` (`localhost,127.0.0.1,::1`) without WPAD/PAC auto-discovery.
