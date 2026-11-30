@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "0.6.29"
+  #define AppVersion "0.6.30"
 #endif
 
 #define AppName "CodexStatus"

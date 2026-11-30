@@ -2,6 +2,14 @@
 
 All notable changes to CodexStatus are documented here.
 
+## [0.6.30] - 2026-11-30
+
+- Eliminate Gemini activity-refresh self-triggering by switching `detect_agy_activity_mtime()` from top-level summary files (`conversation_summaries.db*`, `jetbox_summaries_proto.pb`) to per-session signals under `%USERPROFILE%\.gemini\antigravity-cli\`: non-empty `conversations/*.db-wal` files (`is_file() && len() > 0`) and `brain/<id>/.system_generated/logs/transcript.jsonl` probed across the deduplicated union of active WAL sessions and the Top-16 most recently modified `conversations/<id>.db` prefilter candidates (using path-based `std::fs::metadata` to avoid stale Windows NTFS `DirEntry` timestamps, clamping future clock skew, and explicitly excluding `history.jsonl`, `*.db`, `*.db-shm`, `transcript_full.jsonl`, and `chunks/`).
+- Add two persisted refresh controls in the tray `Refresh & alerts` (`刷新与提醒`) menu with backward-compatible `settings.json` defaults:
+  - `Gemini Auto-Refresh (Activity)` (`Gemini 自动刷新（活动触发）`, default on): disables directory scanning and automatic `/usage` triggers when off, clears queued pending refreshes on disable, and syncs the activity baseline on re-enable to avoid false triggers.
+  - `Refresh on Open` (`展开面板刷新`, default off, applies to both Gemini and Codex) with selectable `1` / `5` / `10` / `15` min intervals (default `10 min`), triggering only on the hidden-to-visible flyout transition when the last update age meets or exceeds the configured interval.
+- Refactor Gemini orchestration and activity scheduling into dedicated modules (`src/gemini/activity.rs` and `src/app/gemini.rs`), deduplicate off-thread session teardown (`drop_session_off_thread`), separate `TUI_READY_FALLBACK_SECS` from `MANUAL_REFRESH_MIN_COOLDOWN_SECS`, remove unused `HostedAgy.started_at` / `GeminiHost::quota_path()`, and eliminate a redundant `observe_quota_updated_at` read in `TIMER_GEMINI_SYNC`.
+
 ## [0.6.29] - 2026-11-30
 
 - Switch the flyout top-right update timestamp in both Gemini (`在线` / `离线`, `Online` / `Offline`) and Codex (`更新` / `Updated`) modes from absolute `HH:MM` to a unified relative age (`刚刚` / `{m}分钟前` / `{h}小时前` / `{d}天前` in Chinese; `just now` / `{m}m ago` / `{h}h ago` / `{d}d ago` in English) with safe clock-skew clamping, refreshed automatically every 30 seconds by `TIMER_CARD` without network requests, and slightly widened header status bounds across Direct2D and GDI to prevent clipping in compact mode.
