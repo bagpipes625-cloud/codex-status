@@ -2,6 +2,10 @@
 
 All notable changes to CodexStatus are documented here.
 
+## [0.6.28] - 2026-11-30
+
+- Fix a `<30s` fast-restart edge case where the 30-second statusLine bridge write throttle skips writing an identical initial frame (`updated_at < host_started_unix`), leaving `ActivityRefreshScheduler::initial_frame_ready` stuck at `false` and blocking subsequent manual and activity-driven `/usage` refreshes: automatically unblock TUI readiness 30 seconds after the hosted `agy` process starts while keeping the strict initial-frame gate during the first 30 seconds.
+
 ## [0.6.27] - 2026-11-30
 
 - Fix continuous Orca multi-agent activity starving automatic `/usage` refreshes in `ActivityRefreshScheduler`: anchor the random `15–45s` post-activity buffer on the first observed activity (`existing.max(earliest)`) instead of pushing `pending_due_at` out indefinitely on every subsequent event.
