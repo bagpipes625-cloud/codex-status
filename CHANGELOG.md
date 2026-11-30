@@ -2,6 +2,13 @@
 
 All notable changes to CodexStatus are documented here.
 
+## [0.6.25] - Unreleased
+
+- Replace the ineffective 120-second `ResizePseudoConsole` keep-alive polling in the hidden ConPTY `agy.exe` host with an Orca conversation-activity-driven and manual built-in `/usage` refresh (`\x1b\x15` → `/usage` → `\r` → `\x1b`, zero LLM tokens) that triggers `agy`'s native `doRefreshQuota` and updates `agy-quota.json` via `statusLine`, using a thread-safe mutex-guarded PTY stdin handle with in-flight coalescing and cancellation on shutdown.
+- Add `ActivityRefreshScheduler` with zero unattended idle heartbeats, pure metadata-only observation of `%USERPROFILE%\.gemini\antigravity-cli\` conversation activity files (`conversation_summaries.db-wal`, `conversation_summaries.db`, `jetbox_summaries_proto.pb`), randomized `15–45s` post-activity buffer, randomized `8–14 min` cooldown, `30s` minimum manual refresh cooldown (aligned with the bridge write throttle), and buffered refresh on wake-from-sleep only when a consumed window crosses its `resets_at` boundary.
+- Remove the 15-minute staleness rejection for live hosted `agy` sessions and preserve live unused 5-hour/weekly quota windows across multi-hour idle periods (only reporting errors when the host is stopped/missing, awaiting initial sync, or unresponsive across 3 consecutive `/usage` attempts).
+- Fix `ReplaceFileW` fallback classification in `src/settings.rs` to cover all three Win32 codes (`1175` / `1176` / `1177`) and unwrap `FACILITY_WIN32` HRESULT codes in `windows_error_to_io` so `io::ErrorKind` is preserved accurately.
+
 ## [0.6.24] - 2026-11-30
 
 - Fix a brief black console window flash when launching the hidden ConPTY `agy.exe` host by setting `STARTF_USESHOWWINDOW` with `wShowWindow = SW_HIDE` alongside `STARTF_USESTDHANDLES` in `STARTUPINFOEXW` (without `CREATE_NO_WINDOW`).

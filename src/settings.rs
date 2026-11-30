@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{
-    ERROR_SHARING_VIOLATION, ERROR_UNABLE_TO_MOVE_REPLACEMENT, ERROR_UNABLE_TO_REMOVE_REPLACED,
+    ERROR_SHARING_VIOLATION, ERROR_UNABLE_TO_MOVE_REPLACEMENT, ERROR_UNABLE_TO_MOVE_REPLACEMENT_2,
+    ERROR_UNABLE_TO_REMOVE_REPLACED,
 };
 use windows::Win32::Storage::FileSystem::{
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, REPLACEFILE_WRITE_THROUGH,
@@ -294,12 +295,18 @@ struct ReplaceError {
 
 fn is_replace_fallback_error(error: &windows::core::Error) -> bool {
     let code = error.code();
-    code == HRESULT::from_win32(ERROR_UNABLE_TO_MOVE_REPLACEMENT.0)
-        || code == HRESULT::from_win32(ERROR_UNABLE_TO_REMOVE_REPLACED.0)
+    code == HRESULT::from_win32(ERROR_UNABLE_TO_REMOVE_REPLACED.0)
+        || code == HRESULT::from_win32(ERROR_UNABLE_TO_MOVE_REPLACEMENT.0)
+        || code == HRESULT::from_win32(ERROR_UNABLE_TO_MOVE_REPLACEMENT_2.0)
 }
 
 fn windows_error_to_io(error: windows::core::Error) -> io::Error {
-    io::Error::from_raw_os_error(error.code().0)
+    let raw = error.code().0 as u32;
+    if (raw & 0xFFFF_0000) == 0x8007_0000 {
+        io::Error::from_raw_os_error((raw & 0xFFFF) as i32)
+    } else {
+        io::Error::from_raw_os_error(error.code().0)
+    }
 }
 
 fn replace_file(temporary: &Path, destination: &Path) -> Result<(), ReplaceError> {
@@ -333,9 +340,9 @@ fn replace_file(temporary: &Path, destination: &Path) -> Result<(), ReplaceError
     }) {
         Ok(()) => Ok(()),
         Err(error) if is_replace_fallback_error(&error) => {
-            // ReplaceFileW 1176/1177 may have already removed the destination while
-            // leaving the temporary file intact. Fall back to MoveFileExW and preserve
-            // the temporary file if fallback also fails so neither copy is lost.
+            // ReplaceFileW 1175/1176/1177 may have already removed or partially moved the
+            // destination while leaving the temporary file intact. Fall back to MoveFileExW
+            // and preserve the temporary file if fallback also fails so neither copy is lost.
             move_fallback().map_err(|fallback_error| ReplaceError {
                 error: windows_error_to_io(fallback_error),
                 preserve_temporary: true,
@@ -553,17 +560,37 @@ mod tests {
     }
 
     #[test]
-    fn replace_fallback_classifier_matches_1176_and_1177_only() {
+    fn replace_fallback_classifier_matches_1175_1176_and_1177_only() {
+        let e1175 = windows::core::Error::from_hresult(HRESULT::from_win32(
+            ERROR_UNABLE_TO_REMOVE_REPLACED.0,
+        ));
         let e1176 = windows::core::Error::from_hresult(HRESULT::from_win32(
             ERROR_UNABLE_TO_MOVE_REPLACEMENT.0,
         ));
         let e1177 = windows::core::Error::from_hresult(HRESULT::from_win32(
-            ERROR_UNABLE_TO_REMOVE_REPLACED.0,
+            ERROR_UNABLE_TO_MOVE_REPLACEMENT_2.0,
         ));
         let sharing =
             windows::core::Error::from_hresult(HRESULT::from_win32(ERROR_SHARING_VIOLATION.0));
+        assert!(is_replace_fallback_error(&e1175));
         assert!(is_replace_fallback_error(&e1176));
         assert!(is_replace_fallback_error(&e1177));
         assert!(!is_replace_fallback_error(&sharing));
+    }
+
+    #[test]
+    fn windows_error_to_io_preserves_win32_error_kind() {
+        use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND};
+        let denied = windows_error_to_io(windows::core::Error::from_hresult(HRESULT::from_win32(
+            ERROR_ACCESS_DENIED.0,
+        )));
+        assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(denied.raw_os_error(), Some(ERROR_ACCESS_DENIED.0 as i32));
+
+        let not_found = windows_error_to_io(windows::core::Error::from_hresult(
+            HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0),
+        ));
+        assert_eq!(not_found.kind(), io::ErrorKind::NotFound);
+        assert_eq!(not_found.raw_os_error(), Some(ERROR_FILE_NOT_FOUND.0 as i32));
     }
 }

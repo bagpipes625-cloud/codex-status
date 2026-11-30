@@ -116,10 +116,6 @@ const REFRESH_ANIMATION_INTERVAL_MS: u32 = 16;
 const RESET_RESULT_POLL_INTERVAL_MS: u32 = 250;
 const GEMINI_FAST_SYNC_INTERVAL_MS: u32 = 2_000;
 const GEMINI_FAST_SYNC_WINDOW: Duration = Duration::from_secs(30);
-const GEMINI_NUDGE_INTERVAL: Duration = Duration::from_secs(120);
-const GEMINI_NUDGE_STALE_SECS: i64 = 120;
-const GEMINI_FLYOUT_NUDGE_STALE_SECS: i64 = 30;
-const GEMINI_NUDGE_UNRESPONSIVE_LIMIT: u8 = 3;
 
 const HISTORY_SAVE_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const BACKGROUND_PREFETCH_INTERVAL: Duration = Duration::from_secs(15 * 60);
@@ -215,86 +211,16 @@ fn should_run_gemini_host(provider: ProviderKind, gemini_host_enabled: bool) -> 
     provider == ProviderKind::Gemini && gemini_host_enabled
 }
 
-#[derive(Debug, Default)]
-struct GeminiNudgeTracker {
-    last_nudge_at: Option<Instant>,
-    pending_baseline_updated_at: Option<i64>,
-    consecutive_unresponsive: u8,
-    unresponsive_warned: bool,
-}
-
-impl GeminiNudgeTracker {
-    fn reset(&mut self) {
-        *self = Self::default();
-    }
-
-    fn observe_updated_at(&mut self, updated_at: Option<i64>) {
-        if let (Some(baseline), Some(current)) = (self.pending_baseline_updated_at, updated_at)
-            && current > baseline
-        {
-            self.pending_baseline_updated_at = None;
-            self.consecutive_unresponsive = 0;
-            self.unresponsive_warned = false;
-        }
-    }
-
-    fn should_periodic_nudge(
-        &self,
-        now_ts: i64,
-        now_inst: Instant,
-        updated_at: Option<i64>,
-    ) -> bool {
-        let data_stale = updated_at.is_none_or(|ts| {
-            ts > now_ts.saturating_add(crate::gemini::MAX_FUTURE_CLOCK_SKEW_SECS)
-                || now_ts.saturating_sub(ts) > GEMINI_NUDGE_STALE_SECS
-        });
-        if !data_stale {
-            return false;
-        }
-        self.last_nudge_at
-            .is_none_or(|last| now_inst.saturating_duration_since(last) >= GEMINI_NUDGE_INTERVAL)
-    }
-
-    fn should_flyout_nudge(&self, now_ts: i64, updated_at: Option<i64>) -> bool {
-        updated_at.is_none_or(|ts| {
-            ts > now_ts.saturating_add(crate::gemini::MAX_FUTURE_CLOCK_SKEW_SECS)
-                || now_ts.saturating_sub(ts) > GEMINI_FLYOUT_NUDGE_STALE_SECS
-        })
-    }
-
-    fn record_nudge_sent(&mut self, now_inst: Instant, baseline_updated_at: Option<i64>) -> bool {
-        let mut newly_unresponsive = false;
-        if self.pending_baseline_updated_at.is_some() {
-            self.consecutive_unresponsive = self.consecutive_unresponsive.saturating_add(1);
-            if self.consecutive_unresponsive >= GEMINI_NUDGE_UNRESPONSIVE_LIMIT
-                && !self.unresponsive_warned
-            {
-                self.unresponsive_warned = true;
-                newly_unresponsive = true;
-            }
-        }
-        self.last_nudge_at = Some(now_inst);
-        self.pending_baseline_updated_at = Some(baseline_updated_at.unwrap_or(0));
-        newly_unresponsive
-    }
-
-    fn record_fast_sync_expired(&mut self, current_updated_at: Option<i64>) -> bool {
-        self.observe_updated_at(current_updated_at);
-        if self.pending_baseline_updated_at.take().is_some() {
-            self.consecutive_unresponsive = self.consecutive_unresponsive.saturating_add(1);
-            if self.consecutive_unresponsive >= GEMINI_NUDGE_UNRESPONSIVE_LIMIT
-                && !self.unresponsive_warned
-            {
-                self.unresponsive_warned = true;
-                return true;
-            }
-        }
-        false
-    }
-
-    fn is_unresponsive(&self) -> bool {
-        self.consecutive_unresponsive >= GEMINI_NUDGE_UNRESPONSIVE_LIMIT
-    }
+fn has_crossed_consumed_reset_boundary(display: &DisplayState, now: i64) -> bool {
+    let Some(snapshot) = display.snapshot.as_ref() else {
+        return false;
+    };
+    let claude_5h = snapshot.account.claude_quotas.as_ref().and_then(|c| c.five_hour.as_ref());
+    let claude_wk = snapshot.account.claude_quotas.as_ref().and_then(|c| c.weekly.as_ref());
+    [snapshot.session.as_ref(), snapshot.weekly.as_ref(), claude_5h, claude_wk]
+        .into_iter()
+        .flatten()
+        .any(|window| !window.is_unused(now) && window.resets_at.is_some_and(|reset| reset <= now))
 }
 
 struct ProviderSlot {
@@ -433,7 +359,7 @@ struct AppState {
     gemini_host_start_gen: u64,
     gemini_host_results: Receiver<GeminiHostStartOutcome>,
     gemini_host_results_tx: SyncSender<GeminiHostStartOutcome>,
-    gemini_nudge: GeminiNudgeTracker,
+    gemini_scheduler: crate::gemini::ActivityRefreshScheduler,
     gemini_last_file_stamp: Option<(Option<std::time::SystemTime>, u64)>,
     gemini_fast_sync_until: Option<Instant>,
     providers: [ProviderSlot; 2],
@@ -577,7 +503,7 @@ pub fn run() -> Result<(), AppError> {
         gemini_host_start_gen: 0,
         gemini_host_results,
         gemini_host_results_tx,
-        gemini_nudge: GeminiNudgeTracker::default(),
+        gemini_scheduler: crate::gemini::ActivityRefreshScheduler::new(),
         gemini_last_file_stamp: None,
         gemini_fast_sync_until: None,
         providers: Default::default(),
@@ -860,7 +786,7 @@ unsafe extern "system" fn main_window_proc(
                             state.refresh_time_sensitive_state();
                             if state.settings.provider == ProviderKind::Gemini {
                                 state.poll_gemini_local_file(false);
-                                state.maybe_periodic_nudge_gemini();
+                                state.poll_gemini_activity_refresh();
                             }
                             if IsWindowVisible(state.flyout).as_bool() {
                                 let _ = InvalidateRect(Some(state.flyout), None, false);
@@ -1404,7 +1330,7 @@ impl AppState {
         self.gemini_host_starting = false;
         self.gemini_host_start_gen = self.gemini_host_start_gen.wrapping_add(1);
         self.stop_gemini_fast_sync();
-        self.gemini_nudge.reset();
+        self.gemini_scheduler.reset();
         if let Some(session) = self.gemini_host.as_mut().and_then(|h| h.take_session()) {
             let _ = thread::Builder::new()
                 .name("codex-status-agy-stop".to_owned())
@@ -1443,7 +1369,10 @@ impl AppState {
                             .stack_size(128 * 1024)
                             .spawn(move || drop(old));
                     }
-                    self.gemini_nudge.reset();
+                    self.gemini_scheduler.on_host_started(
+                        Instant::now(),
+                        crate::gemini::detect_orca_activity_mtime(),
+                    );
                     self.start_gemini_fast_sync();
                 }
             }
@@ -1494,16 +1423,20 @@ impl AppState {
             .and_then(|d| i64::try_from(d.as_secs()).ok())
     }
 
-    fn nudge_gemini_statusline(&mut self) {
+    fn trigger_gemini_usage_refresh(&mut self) {
         if self.settings.provider != ProviderKind::Gemini || !self.gemini_host_running() {
             return;
         }
         let baseline = self.current_gemini_updated_at();
-        self.gemini_nudge.observe_updated_at(baseline);
-        let nudge_ok =
-            self.gemini_host.as_mut().is_some_and(|host| host.nudge_statusline().is_ok());
-        if nudge_ok {
-            let newly_unresponsive = self.gemini_nudge.record_nudge_sent(Instant::now(), baseline);
+        self.gemini_scheduler.observe_quota_updated_at(baseline);
+        let dispatched = self
+            .gemini_host
+            .as_mut()
+            .and_then(|host| host.trigger_usage_refresh().ok())
+            .unwrap_or(false);
+        if dispatched {
+            let newly_unresponsive =
+                self.gemini_scheduler.record_refresh_triggered(Instant::now(), baseline);
             self.start_gemini_fast_sync();
             if newly_unresponsive {
                 self.notify_gemini_statusline_unresponsive();
@@ -1511,29 +1444,17 @@ impl AppState {
         }
     }
 
-    fn maybe_periodic_nudge_gemini(&mut self) {
+    fn poll_gemini_activity_refresh(&mut self) {
         if self.settings.provider != ProviderKind::Gemini || !self.gemini_host_running() {
             return;
         }
+        let now = Instant::now();
         let updated_at = self.current_gemini_updated_at();
-        self.gemini_nudge.observe_updated_at(updated_at);
-        if self.gemini_nudge.should_periodic_nudge(
-            Utc::now().timestamp(),
-            Instant::now(),
-            updated_at,
-        ) {
-            self.nudge_gemini_statusline();
-        }
-    }
-
-    pub(super) fn maybe_nudge_gemini_on_flyout_open(&mut self) {
-        if self.settings.provider != ProviderKind::Gemini || !self.gemini_host_running() {
-            return;
-        }
-        let updated_at = self.current_gemini_updated_at();
-        self.gemini_nudge.observe_updated_at(updated_at);
-        if self.gemini_nudge.should_flyout_nudge(Utc::now().timestamp(), updated_at) {
-            self.nudge_gemini_statusline();
+        self.gemini_scheduler.observe_quota_updated_at(updated_at);
+        let activity_mtime = crate::gemini::detect_orca_activity_mtime();
+        self.gemini_scheduler.observe_activity(now, activity_mtime);
+        if self.gemini_scheduler.should_trigger_activity_refresh(now) {
+            self.trigger_gemini_usage_refresh();
         }
     }
 
@@ -1550,15 +1471,16 @@ impl AppState {
     fn poll_gemini_fast_sync(&mut self) {
         let expired = self.gemini_fast_sync_until.is_none_or(|until| Instant::now() >= until);
         let prev_updated_at = self.current_gemini_updated_at();
-        self.gemini_nudge.observe_updated_at(prev_updated_at);
+        self.gemini_scheduler.observe_quota_updated_at(prev_updated_at);
         self.poll_gemini_local_file(true);
         let updated_after = self.current_gemini_updated_at();
-        self.gemini_nudge.observe_updated_at(updated_after);
+        self.gemini_scheduler.observe_quota_updated_at(updated_after);
         let ready = self.slot(ProviderKind::Gemini).display.refresh_state == RefreshState::Live
-            && self.gemini_nudge.pending_baseline_updated_at.is_none();
+            && !self.gemini_scheduler.has_pending_sync();
         if ready || expired {
             if expired && !ready {
-                let newly_unresponsive = self.gemini_nudge.record_fast_sync_expired(updated_after);
+                let newly_unresponsive =
+                    self.gemini_scheduler.record_sync_window_expired(updated_after);
                 if newly_unresponsive {
                     self.notify_gemini_statusline_unresponsive();
                 }
@@ -1567,7 +1489,7 @@ impl AppState {
         }
     }
 
-    fn poll_gemini_local_file(&mut self, force_read: bool) {
+    pub(super) fn poll_gemini_local_file(&mut self, force_read: bool) {
         let stamp = self.current_gemini_file_stamp();
         let file_changed = stamp != self.gemini_last_file_stamp;
         let needs_check = force_read
@@ -1581,7 +1503,9 @@ impl AppState {
     pub(super) fn refresh_gemini_local(&mut self, force: bool) {
         if force && self.settings.provider == ProviderKind::Gemini {
             if self.gemini_host_running() {
-                self.nudge_gemini_statusline();
+                if self.gemini_scheduler.can_trigger_manual_refresh(Instant::now()) {
+                    self.trigger_gemini_usage_refresh();
+                }
             } else if self.settings.gemini_host_enabled {
                 self.request_start_gemini_host(false);
             }
@@ -1592,7 +1516,7 @@ impl AppState {
         };
         self.gemini_last_file_stamp = self.current_gemini_file_stamp();
         let updated_at = self.current_gemini_updated_at();
-        self.gemini_nudge.observe_updated_at(updated_at);
+        self.gemini_scheduler.observe_quota_updated_at(updated_at);
         let quota_path = self.gemini_quota_path();
         let mut result = crate::gemini::fetch(&quota_path, status);
         if result.is_err() && self.gemini_host_starting {
@@ -1604,10 +1528,7 @@ impl AppState {
                 account_key: None,
                 token_usage: None,
             });
-        } else if result.is_err()
-            && self.gemini_nudge.is_unresponsive()
-            && self.gemini_host_running()
-        {
+        } else if self.gemini_scheduler.is_unresponsive() && self.gemini_host_running() {
             result = Err(AppServerFailure {
                 error: crate::app_server::AppServerError::Rpc {
                     method: "gemini/local",
@@ -1797,6 +1718,15 @@ impl AppState {
             slot.reset_refresh.begin_if_due(&slot.display, now, slot.refreshing)
         };
         if due_reset {
+            if self.settings.provider == ProviderKind::Gemini
+                && self.gemini_host_running()
+                && has_crossed_consumed_reset_boundary(
+                    &self.slot(ProviderKind::Gemini).display,
+                    now,
+                )
+            {
+                self.gemini_scheduler.schedule_buffered_refresh(Instant::now());
+            }
             self.start_refresh(false);
         }
         if self
@@ -1825,8 +1755,10 @@ impl AppState {
         let now = Utc::now().timestamp();
         self.refresh_time_sensitive_state();
         if self.settings.provider == ProviderKind::Gemini {
-            if self.gemini_host_running() {
-                self.nudge_gemini_statusline();
+            let crossed_consumed_reset =
+                has_crossed_consumed_reset_boundary(&self.slot(ProviderKind::Gemini).display, now);
+            if self.gemini_host_running() && crossed_consumed_reset {
+                self.gemini_scheduler.schedule_buffered_refresh(Instant::now());
             }
             self.refresh_gemini_local(false);
             return;
@@ -2230,49 +2162,38 @@ mod tests {
     }
 
     #[test]
-    fn gemini_nudge_tracker_throttles_and_warns_after_three_unresponsive_attempts() {
-        let start = Instant::now();
-        let mut tracker = GeminiNudgeTracker::default();
+    fn consumed_reset_boundary_check_ignores_unused_and_future_windows() {
+        let now = 1_000;
+        let unused = DisplayState::live(QuotaSnapshot {
+            weekly: Some(QuotaWindow {
+                used_percent: 0.0,
+                remaining_percent: 100.0,
+                window_minutes: WEEK_MINUTES,
+                resets_at: Some(500),
+            }),
+            session: Some(QuotaWindow {
+                used_percent: 10.0,
+                remaining_percent: 90.0,
+                window_minutes: SESSION_MINUTES,
+                resets_at: Some(1_500),
+            }),
+            account: AccountSummary::default(),
+            fetched_at: 900,
+        });
+        assert!(!has_crossed_consumed_reset_boundary(&unused, now));
 
-        // Fresh data (<= 120s) should not trigger periodic nudge; > 30s triggers flyout nudge.
-        assert!(!tracker.should_periodic_nudge(1_120, start, Some(1_000)));
-        assert!(tracker.should_periodic_nudge(1_121, start, Some(1_000)));
-        assert!(!tracker.should_flyout_nudge(1_030, Some(1_000)));
-        assert!(tracker.should_flyout_nudge(1_031, Some(1_000)));
-
-        // Attempt 1 -> fast sync expires without progress -> count = 1 (no warning yet).
-        assert!(!tracker.record_nudge_sent(start, Some(1_000)));
-        assert!(!tracker.should_periodic_nudge(
-            1_200,
-            start + Duration::from_secs(60),
-            Some(1_000)
-        ));
-        assert!(!tracker.record_fast_sync_expired(Some(1_000)));
-        assert!(!tracker.is_unresponsive());
-
-        // Attempt 2 -> expires without progress -> count = 2 (no warning yet).
-        let t2 = start + Duration::from_secs(120);
-        assert!(tracker.should_periodic_nudge(1_240, t2, Some(1_000)));
-        assert!(!tracker.record_nudge_sent(t2, Some(1_000)));
-        assert!(!tracker.record_fast_sync_expired(Some(1_000)));
-        assert!(!tracker.is_unresponsive());
-
-        // Attempt 3 -> expires without progress -> count = 3 -> warns once.
-        let t3 = start + Duration::from_secs(240);
-        assert!(!tracker.record_nudge_sent(t3, Some(1_000)));
-        assert!(tracker.record_fast_sync_expired(Some(1_000)));
-        assert!(tracker.is_unresponsive());
-
-        // Attempt 4 -> does not re-warn while still unresponsive.
-        let t4 = start + Duration::from_secs(360);
-        assert!(!tracker.record_nudge_sent(t4, Some(1_000)));
-        assert!(!tracker.record_fast_sync_expired(Some(1_000)));
-
-        // Recovery once updated_at advances past baseline.
-        let t5 = start + Duration::from_secs(480);
-        assert!(!tracker.record_nudge_sent(t5, Some(1_000)));
-        tracker.observe_updated_at(Some(1_481));
-        assert!(!tracker.is_unresponsive());
+        let crossed = DisplayState::live(QuotaSnapshot {
+            weekly: None,
+            session: Some(QuotaWindow {
+                used_percent: 25.0,
+                remaining_percent: 75.0,
+                window_minutes: SESSION_MINUTES,
+                resets_at: Some(1_000),
+            }),
+            account: AccountSummary::default(),
+            fetched_at: 900,
+        });
+        assert!(has_crossed_consumed_reset_boundary(&crossed, now));
     }
 
     #[test]

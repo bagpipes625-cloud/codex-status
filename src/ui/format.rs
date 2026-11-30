@@ -139,8 +139,9 @@ fn claude_reset_hint(window: &QuotaWindow, now: i64, locale: Locale) -> String {
 
 pub(super) fn claude_summary_rows(state: &DisplayState, locale: Locale) -> ClaudeSummaryRows {
     let now = chrono::Utc::now().timestamp();
+    let is_live = state.refresh_state == crate::model::RefreshState::Live;
     let summarize = |window: Option<&QuotaWindow>, fetched_at: i64| -> ClaudeWindowSummary {
-        match window.filter(|w| w.is_cache_valid(now, fetched_at)) {
+        match window.filter(|w| w.is_display_valid(now, fetched_at, is_live)) {
             Some(w) => ClaudeWindowSummary {
                 percent: Some(w.display_percent()),
                 reset_hint: claude_reset_hint(w, now, locale),

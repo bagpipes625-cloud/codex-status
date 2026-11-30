@@ -329,7 +329,9 @@ impl AppState {
         self.theme = ui::detect_theme(&self.settings.theme);
         ui::configure_flyout(self.flyout, self.theme);
         self.position_flyout(true);
-        self.maybe_nudge_gemini_on_flyout_open();
+        if self.settings.provider == ProviderKind::Gemini {
+            self.poll_gemini_local_file(false);
+        }
         if self.refresh_feedback
             && self.active_slot().refreshing
             && self.refresh_animation_started.is_none()

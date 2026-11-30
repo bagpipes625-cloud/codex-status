@@ -15,15 +15,218 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub use host::{AgyHostConfig, GeminiHost, GeminiHostStatus, HostError, resolve_agy_binary};
 
 const MAX_BRIDGE_STDIN_BYTES: usize = 256 * 1024;
 const MAX_QUOTA_FILE_BYTES: u64 = 256 * 1024;
 const BRIDGE_WRITE_THROTTLE_SECS: i64 = 30;
-pub const QUOTA_STALE_SECS: i64 = 15 * 60;
 pub const MAX_FUTURE_CLOCK_SKEW_SECS: i64 = 300;
+pub const ACTIVITY_BUFFER_MIN_SECS: u64 = 15;
+pub const ACTIVITY_BUFFER_MAX_SECS: u64 = 45;
+pub const ACTIVITY_COOLDOWN_MIN_SECS: u64 = 8 * 60;
+pub const ACTIVITY_COOLDOWN_MAX_SECS: u64 = 14 * 60;
+pub const MANUAL_REFRESH_MIN_COOLDOWN_SECS: u64 = 30;
+pub const UNRESPONSIVE_LIMIT: u8 = 3;
+
+const ORCA_ACTIVITY_SIGNAL_FILES: [&str; 3] =
+    ["conversation_summaries.db-wal", "conversation_summaries.db", "jetbox_summaries_proto.pb"];
+
+static RNG_SEED_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Pure read-only check of Orca/agy conversation activity files under
+/// `%USERPROFILE%\.gemini\antigravity-cli\`. Only reads file metadata (`modified()`),
+/// never opens or locks SQLite files, and quietly returns `None` if absent.
+pub fn detect_orca_activity_mtime() -> Option<SystemTime> {
+    let profile = std::env::var_os("USERPROFILE")?;
+    let dir = PathBuf::from(profile).join(".gemini").join("antigravity-cli");
+    detect_activity_mtime_in(&dir)
+}
+
+pub fn detect_activity_mtime_in(dir: &Path) -> Option<SystemTime> {
+    ORCA_ACTIVITY_SIGNAL_FILES
+        .iter()
+        .filter_map(|name| fs::metadata(dir.join(name)).and_then(|m| m.modified()).ok())
+        .max()
+}
+
+/// De-mechanized activity-driven `/usage` refresh scheduler.
+///
+/// - Zero unattended heartbeat: never auto-refreshes without observed conversation activity.
+/// - Random buffer delay (`15..=45s`) after activity so a conversation turn settles first.
+/// - Random cooldown (`8..=14 min`, `480..=840s`) between automatic `/usage` refreshes.
+/// - Manual refresh enforces a `30s` minimum cooldown aligned with the bridge write throttle.
+#[derive(Debug, Clone)]
+pub struct ActivityRefreshScheduler {
+    rng_state: u64,
+    last_seen_activity: Option<SystemTime>,
+    pending_due_at: Option<Instant>,
+    cooldown_until: Option<Instant>,
+    manual_cooldown_until: Option<Instant>,
+    pending_baseline_updated_at: Option<i64>,
+    consecutive_unresponsive: u8,
+    unresponsive_warned: bool,
+}
+
+impl Default for ActivityRefreshScheduler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ActivityRefreshScheduler {
+    pub fn new() -> Self {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let count = RNG_SEED_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = u64::from(std::process::id());
+        let addr = (&raw const count) as usize as u64;
+        let seed = (nanos as u64)
+            ^ ((nanos >> 64) as u64).rotate_left(17)
+            ^ pid.rotate_left(31)
+            ^ addr.rotate_left(7)
+            ^ count.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        Self::with_seed(seed)
+    }
+
+    pub fn with_seed(seed: u64) -> Self {
+        let rng_state = if seed == 0 { 0xA076_1D64_78BD_642F } else { seed };
+        Self {
+            rng_state,
+            last_seen_activity: None,
+            pending_due_at: None,
+            cooldown_until: None,
+            manual_cooldown_until: None,
+            pending_baseline_updated_at: None,
+            consecutive_unresponsive: 0,
+            unresponsive_warned: false,
+        }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.rng_state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng_state = if x == 0 { 0xA076_1D64_78BD_642F } else { x };
+        self.rng_state
+    }
+
+    fn next_range_secs(&mut self, min_secs: u64, max_secs: u64) -> Duration {
+        let span = max_secs.saturating_sub(min_secs).saturating_add(1);
+        Duration::from_secs(min_secs + (self.next_u64() % span))
+    }
+
+    pub fn reset(&mut self) {
+        self.last_seen_activity = None;
+        self.pending_due_at = None;
+        self.cooldown_until = None;
+        self.manual_cooldown_until = None;
+        self.pending_baseline_updated_at = None;
+        self.consecutive_unresponsive = 0;
+        self.unresponsive_warned = false;
+    }
+
+    pub fn on_host_started(&mut self, now: Instant, initial_activity: Option<SystemTime>) {
+        self.reset();
+        self.last_seen_activity = initial_activity;
+        let cooldown = self.next_range_secs(ACTIVITY_COOLDOWN_MIN_SECS, ACTIVITY_COOLDOWN_MAX_SECS);
+        self.cooldown_until = Some(now + cooldown);
+        self.manual_cooldown_until =
+            Some(now + Duration::from_secs(MANUAL_REFRESH_MIN_COOLDOWN_SECS));
+    }
+
+    /// Observes the latest Orca conversation activity timestamp.
+    /// Returns `true` when new activity was detected and scheduled.
+    pub fn observe_activity(&mut self, now: Instant, activity_mtime: Option<SystemTime>) -> bool {
+        let Some(mtime) = activity_mtime else {
+            return false;
+        };
+        if self.last_seen_activity.is_some_and(|prev| mtime <= prev) {
+            return false;
+        }
+        self.last_seen_activity = Some(mtime);
+        self.schedule_buffered_refresh(now);
+        true
+    }
+
+    /// Schedules a pending refresh after a random `15..=45s` buffer (respecting any active
+    /// cooldown). Used for both conversation activity and wake-from-sleep reset crossings.
+    pub fn schedule_buffered_refresh(&mut self, now: Instant) {
+        let buffer = self.next_range_secs(ACTIVITY_BUFFER_MIN_SECS, ACTIVITY_BUFFER_MAX_SECS);
+        let earliest = self.cooldown_until.map_or(now, |c| c.max(now));
+        let candidate = earliest + buffer;
+        self.pending_due_at = Some(match self.pending_due_at {
+            Some(existing) => existing.max(now + buffer).max(earliest),
+            None => candidate,
+        });
+    }
+
+    pub fn should_trigger_activity_refresh(&self, now: Instant) -> bool {
+        self.pending_due_at.is_some_and(|due| now >= due)
+            && self.cooldown_until.is_none_or(|c| now >= c)
+    }
+
+    pub fn can_trigger_manual_refresh(&self, now: Instant) -> bool {
+        self.manual_cooldown_until.is_none_or(|c| now >= c)
+    }
+
+    pub fn observe_quota_updated_at(&mut self, updated_at: Option<i64>) {
+        if let (Some(baseline), Some(current)) = (self.pending_baseline_updated_at, updated_at)
+            && current > baseline
+        {
+            self.pending_baseline_updated_at = None;
+            self.consecutive_unresponsive = 0;
+            self.unresponsive_warned = false;
+        }
+    }
+
+    /// Records that a `/usage` refresh was dispatched. Resets the next random cooldown and
+    /// returns `true` if this attempt newly crossed the 3-strike unresponsive threshold.
+    pub fn record_refresh_triggered(
+        &mut self,
+        now: Instant,
+        baseline_updated_at: Option<i64>,
+    ) -> bool {
+        let mut newly_unresponsive = false;
+        if self.pending_baseline_updated_at.is_some() {
+            self.consecutive_unresponsive = self.consecutive_unresponsive.saturating_add(1);
+            if self.consecutive_unresponsive >= UNRESPONSIVE_LIMIT && !self.unresponsive_warned {
+                self.unresponsive_warned = true;
+                newly_unresponsive = true;
+            }
+        }
+        self.pending_due_at = None;
+        let cooldown = self.next_range_secs(ACTIVITY_COOLDOWN_MIN_SECS, ACTIVITY_COOLDOWN_MAX_SECS);
+        self.cooldown_until = Some(now + cooldown);
+        self.manual_cooldown_until =
+            Some(now + Duration::from_secs(MANUAL_REFRESH_MIN_COOLDOWN_SECS));
+        self.pending_baseline_updated_at = Some(baseline_updated_at.unwrap_or(0));
+        newly_unresponsive
+    }
+
+    pub fn record_sync_window_expired(&mut self, current_updated_at: Option<i64>) -> bool {
+        self.observe_quota_updated_at(current_updated_at);
+        if self.pending_baseline_updated_at.take().is_some() {
+            self.consecutive_unresponsive = self.consecutive_unresponsive.saturating_add(1);
+            if self.consecutive_unresponsive >= UNRESPONSIVE_LIMIT && !self.unresponsive_warned {
+                self.unresponsive_warned = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn has_pending_sync(&self) -> bool {
+        self.pending_baseline_updated_at.is_some()
+    }
+
+    pub fn is_unresponsive(&self) -> bool {
+        self.consecutive_unresponsive >= UNRESPONSIVE_LIMIT
+    }
+}
 
 const BUCKET_GEMINI_5H: &str = "gemini-5h";
 const BUCKET_GEMINI_WEEKLY: &str = "gemini-weekly";
@@ -239,9 +442,7 @@ pub fn fetch_at(
     let record: StatusLineQuotaFile = serde_json::from_slice(&bytes)
         .map_err(|_| failure("Invalid local Antigravity quota file"))?;
 
-    if record.updated_at > now.saturating_add(MAX_FUTURE_CLOCK_SKEW_SECS)
-        || now.saturating_sub(record.updated_at) > QUOTA_STALE_SECS
-    {
+    if record.updated_at > now.saturating_add(MAX_FUTURE_CLOCK_SKEW_SECS) {
         return Err(failure(
             "Built-in agy quota data is stale; restart built-in agy from the tray menu",
         ));
@@ -484,7 +685,7 @@ mod tests {
     }
 
     #[test]
-    fn fetch_reports_stopped_not_installed_waiting_and_stale_states() {
+    fn fetch_reports_stopped_not_installed_waiting_and_stays_valid_while_idle() {
         let suffix = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let dir = std::env::temp_dir().join(format!("codex-status-gemini-fetch-{suffix}"));
         let path = dir.join("agy-quota.json");
@@ -507,10 +708,109 @@ mod tests {
         assert_eq!(ok.quota.session.as_ref().unwrap().display_percent(), 97);
         assert!(ok.account_key.as_deref().unwrap().starts_with("gemini:"));
 
-        let stale = fetch_at(&path, running, now + QUOTA_STALE_SECS + 1).unwrap_err();
-        assert!(stale.error.to_string().to_ascii_lowercase().contains("stale"));
+        // Long idle (e.g. 6 hours without new activity) must remain valid while host is alive.
+        let idle_ok = fetch_at(&path, running, now + 6 * 3600).unwrap();
+        assert_eq!(idle_ok.quota.session.as_ref().unwrap().display_percent(), 97);
 
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn activity_detector_reads_latest_mtime_and_handles_missing_dir() {
+        let suffix = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let missing = std::env::temp_dir().join(format!("codex-status-missing-orca-{suffix}"));
+        assert!(detect_activity_mtime_in(&missing).is_none());
+
+        let dir = std::env::temp_dir().join(format!("codex-status-orca-activity-{suffix}"));
+        fs::create_dir_all(&dir).unwrap();
+        assert!(detect_activity_mtime_in(&dir).is_none());
+
+        fs::write(dir.join("unrelated.txt"), b"x").unwrap();
+        assert!(detect_activity_mtime_in(&dir).is_none());
+
+        fs::write(dir.join("conversation_summaries.db"), b"db").unwrap();
+        let first = detect_activity_mtime_in(&dir).expect("db mtime");
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(dir.join("jetbox_summaries_proto.pb"), b"pb").unwrap();
+        let second = detect_activity_mtime_in(&dir).expect("pb mtime");
+        assert!(second >= first);
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn activity_scheduler_has_zero_idle_heartbeat_and_enforces_random_buffer_and_cooldown() {
+        let start = Instant::now();
+        let t0 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let mut sched = ActivityRefreshScheduler::with_seed(42);
+        sched.on_host_started(start, Some(t0));
+
+        // Zero unattended heartbeat: hours of idle with unchanged activity never trigger.
+        assert!(!sched.observe_activity(start + Duration::from_secs(3600), Some(t0)));
+        assert!(!sched.should_trigger_activity_refresh(start + Duration::from_secs(3600)));
+
+        // New activity during initial cooldown (8..=14 min) is queued, not triggered immediately.
+        let t1 = t0 + Duration::from_secs(10);
+        assert!(sched.observe_activity(start + Duration::from_secs(10), Some(t1)));
+        assert!(!sched.should_trigger_activity_refresh(start + Duration::from_secs(60)));
+        assert!(!sched.should_trigger_activity_refresh(start + Duration::from_secs(479)));
+
+        // Eventually triggers once after cooldown (<= 840s) + buffer (<= 45s).
+        let due_check =
+            start + Duration::from_secs(ACTIVITY_COOLDOWN_MAX_SECS + ACTIVITY_BUFFER_MAX_SECS);
+        assert!(sched.should_trigger_activity_refresh(due_check));
+        assert!(!sched.record_refresh_triggered(due_check, Some(1_000)));
+        sched.observe_quota_updated_at(Some(1_900));
+        assert!(!sched.has_pending_sync());
+
+        // After cooldown expires, new activity waits for random 15..=45s buffer.
+        let after_cd = due_check + Duration::from_secs(ACTIVITY_COOLDOWN_MAX_SECS + 10);
+        let t2 = t1 + Duration::from_secs(1000);
+        assert!(sched.observe_activity(after_cd, Some(t2)));
+        assert!(!sched.should_trigger_activity_refresh(after_cd + Duration::from_secs(14)));
+        assert!(sched.should_trigger_activity_refresh(after_cd + Duration::from_secs(45)));
+    }
+
+    #[test]
+    fn activity_scheduler_enforces_manual_30s_cooldown_and_3_strike_unresponsive() {
+        let start = Instant::now();
+        let mut sched = ActivityRefreshScheduler::with_seed(99);
+        sched.on_host_started(start, None);
+
+        // Within 30s of host start, manual refresh is throttled.
+        assert!(!sched.can_trigger_manual_refresh(start + Duration::from_secs(29)));
+        assert!(sched.can_trigger_manual_refresh(start + Duration::from_secs(30)));
+
+        // Strike 1
+        let t1 = start + Duration::from_secs(30);
+        assert!(!sched.record_refresh_triggered(t1, Some(1_000)));
+        assert!(!sched.can_trigger_manual_refresh(t1 + Duration::from_secs(10)));
+        assert!(!sched.record_sync_window_expired(Some(1_000)));
+        assert!(!sched.is_unresponsive());
+
+        // Strike 2
+        let t2 = t1 + Duration::from_secs(35);
+        assert!(sched.can_trigger_manual_refresh(t2));
+        assert!(!sched.record_refresh_triggered(t2, Some(1_000)));
+        assert!(!sched.record_sync_window_expired(Some(1_000)));
+        assert!(!sched.is_unresponsive());
+
+        // Strike 3 -> warns once
+        let t3 = t2 + Duration::from_secs(35);
+        assert!(!sched.record_refresh_triggered(t3, Some(1_000)));
+        assert!(sched.record_sync_window_expired(Some(1_000)));
+        assert!(sched.is_unresponsive());
+
+        // Strike 4 -> does not re-warn
+        let t4 = t3 + Duration::from_secs(35);
+        assert!(!sched.record_refresh_triggered(t4, Some(1_000)));
+        assert!(!sched.record_sync_window_expired(Some(1_000)));
+
+        // Recovery when updated_at advances
+        let t5 = t4 + Duration::from_secs(35);
+        assert!(!sched.record_refresh_triggered(t5, Some(1_000)));
+        sched.observe_quota_updated_at(Some(1_200));
+        assert!(!sched.is_unresponsive());
     }
 
     #[test]
@@ -604,16 +904,16 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "explicit opt-in only: verifies ResizePseudoConsole nudge refreshes agy-quota.json with zero network requests"]
-    fn live_conpty_nudge_statusline_refreshes_without_network() {
-        assert_eq!(std::env::var("CODEX_STATUS_CONPTY_NUDGE_TEST").as_deref(), Ok("1"));
+    #[ignore = "explicit opt-in only: verifies built-in /usage trigger refreshes agy-quota.json via doRefreshQuota with zero LLM tokens"]
+    fn live_conpty_usage_refresh_triggers_quota_update() {
+        assert_eq!(std::env::var("CODEX_STATUS_CONPTY_USAGE_TEST").as_deref(), Ok("1"));
         let bridge_exe = std::env::var("CODEX_STATUS_BRIDGE_EXE")
             .map(std::path::PathBuf::from)
             .expect("CODEX_STATUS_BRIDGE_EXE must point to built codex-status.exe");
         assert!(bridge_exe.is_file(), "bridge exe missing: {}", bridge_exe.display());
 
         let suffix = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("codex-status-conpty-nudge-{suffix}"));
+        let dir = std::env::temp_dir().join(format!("codex-status-conpty-usage-{suffix}"));
         let config = AgyHostConfig {
             workspace_dir: dir.join("agy-workspace"),
             settings_path: dir.join("agy-statusline-settings.json"),
@@ -624,72 +924,80 @@ mod tests {
         let mut host = GeminiHost::new(config.clone());
         host.start().expect("start ConPTY agy host");
         let pid = host.pid().expect("hosted agy pid");
-        println!("CONPTY_NUDGE_PID={pid}");
+        println!("CONPTY_USAGE_PID={pid}");
 
         // 1. Wait for initial statusLine frame (t1).
-        let init_deadline = Instant::now() + std::time::Duration::from_secs(30);
+        let init_deadline = Instant::now() + Duration::from_secs(30);
         let mut t1 = None;
         while Instant::now() < init_deadline {
             if let Some(ts) = read_quota_updated_at(&config.quota_path) {
                 t1 = Some(ts);
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(500));
+            std::thread::sleep(Duration::from_millis(500));
         }
         let Some(t1) = t1 else {
             host.stop();
             let _ = fs::remove_dir_all(&dir);
             panic!("initial agy-quota.json was not written within 30s");
         };
-        println!("CONPTY_NUDGE_T1={t1}");
+        println!("CONPTY_USAGE_T1={t1}");
 
-        // 2. Sleep 35s so any post-init burst settles and we are past the 30s bridge write throttle.
-        std::thread::sleep(std::time::Duration::from_secs(35));
-        let t_before_nudge = read_quota_updated_at(&config.quota_path)
-            .expect("agy-quota.json should still exist before nudge");
-        let now_before_nudge = Utc::now().timestamp();
-        // Ensure we are strictly past the 30s throttle from the latest pre-nudge write.
-        if now_before_nudge - t_before_nudge < BRIDGE_WRITE_THROTTLE_SECS + 2 {
-            let extra =
-                (BRIDGE_WRITE_THROTTLE_SECS + 2 - (now_before_nudge - t_before_nudge)) as u64;
-            std::thread::sleep(std::time::Duration::from_secs(extra));
+        // 2. Sleep > 32s so any post-init burst settles and we are past the 30s bridge write throttle.
+        std::thread::sleep(Duration::from_secs(33));
+        let t_before_trigger = read_quota_updated_at(&config.quota_path)
+            .expect("agy-quota.json should still exist before /usage");
+        let now_before = Utc::now().timestamp();
+        if now_before - t_before_trigger < BRIDGE_WRITE_THROTTLE_SECS + 2 {
+            let extra = (BRIDGE_WRITE_THROTTLE_SECS + 2 - (now_before - t_before_trigger)) as u64;
+            std::thread::sleep(Duration::from_secs(extra));
         }
-        let t_before_nudge = read_quota_updated_at(&config.quota_path)
-            .expect("agy-quota.json should exist right before nudge");
-        let nudge_ts = Utc::now().timestamp();
-        let before_nudge_utc = Utc::now().to_rfc3339();
-        println!("CONPTY_NUDGE_T1_SETTLED={t_before_nudge}");
-        println!("CONPTY_NUDGE_TRIGGER_TS={nudge_ts}");
-        println!("CONPTY_NUDGE_TRIGGER_UTC={before_nudge_utc}");
+        let t_before_trigger = read_quota_updated_at(&config.quota_path)
+            .expect("agy-quota.json should exist right before /usage");
+        let trigger_ts = Utc::now().timestamp();
+        let trigger_utc = Utc::now().to_rfc3339();
+        println!("CONPTY_USAGE_T1_SETTLED={t_before_trigger}");
+        println!("CONPTY_USAGE_TRIGGER_TS={trigger_ts}");
+        println!("CONPTY_USAGE_TRIGGER_UTC={trigger_utc}");
 
-        // 3. Single alternating ResizePseudoConsole nudge (120 -> 121 cols).
-        host.nudge_statusline().expect("nudge_statusline should succeed");
+        // 3. Trigger built-in `/usage` + Esc sequence.
+        let dispatched =
+            host.trigger_usage_refresh().expect("trigger_usage_refresh should succeed");
+        assert!(dispatched, "expected /usage refresh to be dispatched");
 
-        // 4. Verify updated_at strictly advances to >= nudge_ts within 10s.
-        let nudge_deadline = Instant::now() + std::time::Duration::from_secs(10);
+        // 4. Verify updated_at strictly advances to >= trigger_ts within 12s.
+        let refresh_deadline = Instant::now() + Duration::from_secs(12);
         let mut t2 = None;
-        while Instant::now() < nudge_deadline {
+        while Instant::now() < refresh_deadline {
             if let Some(ts) = read_quota_updated_at(&config.quota_path)
-                && ts > t_before_nudge
-                && ts >= nudge_ts
+                && ts > t_before_trigger
+                && ts >= trigger_ts
             {
                 t2 = Some(ts);
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(250));
+            std::thread::sleep(Duration::from_millis(250));
         }
+        // Allow the trailing Esc to dismiss the panel cleanly before stopping.
+        std::thread::sleep(Duration::from_secs(3));
         let raw_after = fs::read_to_string(&config.quota_path).ok();
+        let captured = host.captured_output_lossy();
         host.stop();
         assert!(!host.is_running(), "hosted agy (pid {pid}) should stop cleanly");
         let _ = fs::remove_dir_all(&dir);
 
         let t2 = t2.unwrap_or_else(|| {
-            panic!("nudge_statusline did not advance updated_at beyond t1={t_before_nudge} (nudge_ts={nudge_ts}); raw={raw_after:?}")
+            let cleaned: String = captured
+                .chars()
+                .filter(|c| !c.is_control() || *c == '\n')
+                .take(1500)
+                .collect();
+            panic!("trigger_usage_refresh did not advance updated_at beyond t1={t_before_trigger} (trigger_ts={trigger_ts}); raw={raw_after:?}; pty_out={cleaned:?}")
         });
-        println!("CONPTY_NUDGE_T2={t2}");
-        println!("CONPTY_NUDGE_DELTA_SECS={}", t2 - t_before_nudge);
-        println!("CONPTY_NUDGE_QUOTA_JSON={}", raw_after.unwrap_or_default());
-        assert!(t2 > t_before_nudge);
-        assert!(t2 >= nudge_ts);
+        println!("CONPTY_USAGE_T2={t2}");
+        println!("CONPTY_USAGE_DELTA_SECS={}", t2 - t_before_trigger);
+        println!("CONPTY_USAGE_QUOTA_JSON={}", raw_after.unwrap_or_default());
+        assert!(t2 > t_before_trigger);
+        assert!(t2 >= trigger_ts);
     }
 }

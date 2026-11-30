@@ -16,17 +16,17 @@ use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
     CloseHandle, E_HANDLE, GlobalFree, HANDLE, HGLOBAL, WAIT_OBJECT_0,
 };
 use windows::Win32::Networking::WinHttp::{
     WINHTTP_CURRENT_USER_IE_PROXY_CONFIG, WinHttpGetIEProxyConfigForCurrentUser,
 };
-use windows::Win32::System::Console::{
-    COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole,
-};
+use windows::Win32::System::Console::{COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
@@ -50,6 +50,10 @@ const PTY_ROWS: i16 = 30;
 const GRACEFUL_STOP_FIRST_WAIT_MS: u32 = 150;
 const GRACEFUL_STOP_SECOND_WAIT_MS: u32 = 650;
 const PROCESS_STOP_WAIT_MS: u32 = 2_000;
+const USAGE_CLEAR_SETTLE_MS: u64 = 100;
+const USAGE_COMMAND_SETTLE_MS: u64 = 150;
+const USAGE_PANEL_CLOSE_DELAY_MS: u64 = 2_500;
+const USAGE_SLEEP_SLICE_MS: u64 = 100;
 
 #[derive(Debug, Clone)]
 pub struct AgyHostConfig {
@@ -179,14 +183,52 @@ pub(crate) struct HostedAgy {
     // then close PseudoConsole so the output pipe hits EOF and the drain thread exits.
     job: Option<OwnedHandle>,
     pty: Option<OwnedPseudoConsole>,
-    pty_input_write: Option<File>,
+    pty_input_write: Arc<Mutex<Option<File>>>,
+    cancel: Arc<AtomicBool>,
+    usage_refresh_in_flight: Arc<AtomicBool>,
     process: Option<OwnedHandle>,
     drain_thread: Option<thread::JoinHandle<()>>,
     #[cfg(test)]
-    captured_output: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    captured_output: Arc<Mutex<Vec<u8>>>,
     pid: u32,
     started_at: Instant,
-    cols_alt: bool,
+}
+
+struct InFlightGuard(Arc<AtomicBool>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn sleep_interruptible(total_ms: u64, cancel: &AtomicBool) -> bool {
+    let mut remaining = total_ms;
+    while remaining > 0 {
+        if cancel.load(Ordering::Acquire) {
+            return false;
+        }
+        let step = remaining.min(USAGE_SLEEP_SLICE_MS);
+        thread::sleep(Duration::from_millis(step));
+        remaining -= step;
+    }
+    !cancel.load(Ordering::Acquire)
+}
+
+fn write_pty_bytes(input: &Mutex<Option<File>>, cancel: &AtomicBool, bytes: &[u8]) -> bool {
+    if cancel.load(Ordering::Acquire) {
+        return false;
+    }
+    let Ok(mut guard) = input.lock() else {
+        return false;
+    };
+    if cancel.load(Ordering::Acquire) {
+        return false;
+    }
+    let Some(ref mut file) = *guard else {
+        return false;
+    };
+    file.write_all(bytes).is_ok() && file.flush().is_ok()
 }
 
 impl HostedAgy {
@@ -197,33 +239,75 @@ impl HostedAgy {
         unsafe { WaitForSingleObject(proc_handle.raw(), 0) != WAIT_OBJECT_0 }
     }
 
-    /// Triggers a single alternating ConPTY resize (120 <-> 121 cols) to drive a zero-network
-    /// TUI redraw and `statusLine` refresh. Must only be called on the UI thread.
-    pub(crate) fn nudge_statusline(&mut self) -> windows::core::Result<()> {
-        if !self.is_alive() {
+    /// Triggers an asynchronous built-in `/usage` refresh inside the hosted `agy` TUI
+    /// (zero LLM tokens) without blocking the UI thread.
+    ///
+    /// Returns `Ok(true)` if a new refresh sequence was dispatched, or `Ok(false)` if
+    /// another `/usage` sequence is already in flight.
+    pub(crate) fn trigger_usage_refresh(&mut self) -> windows::core::Result<bool> {
+        if !self.is_alive() || self.cancel.load(Ordering::Acquire) {
             return Err(windows::core::Error::from_hresult(E_HANDLE));
         }
-        let Some(ref pty) = self.pty else {
-            return Err(windows::core::Error::from_hresult(E_HANDLE));
-        };
-        let cols = if self.cols_alt { PTY_COLS } else { PTY_COLS + 1 };
-        unsafe {
-            ResizePseudoConsole(pty.0, COORD { X: cols, Y: PTY_ROWS })?;
+        if self
+            .usage_refresh_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Ok(false);
         }
-        self.cols_alt = !self.cols_alt;
-        Ok(())
+        let input = Arc::clone(&self.pty_input_write);
+        let cancel = Arc::clone(&self.cancel);
+        let in_flight = Arc::clone(&self.usage_refresh_in_flight);
+        let spawned = thread::Builder::new()
+            .name("codex-status-agy-usage".to_owned())
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let _guard = InFlightGuard(in_flight);
+                // 1. Esc (dismiss any open panel/completion) + Ctrl+U (clear any stray input).
+                if !write_pty_bytes(&input, &cancel, b"\x1b\x15") {
+                    return;
+                }
+                if !sleep_interruptible(USAGE_CLEAR_SETTLE_MS, &cancel) {
+                    return;
+                }
+                // 2. Type built-in slash command `/usage` and wait briefly before confirming.
+                if !write_pty_bytes(&input, &cancel, b"/usage") {
+                    return;
+                }
+                if !sleep_interruptible(USAGE_COMMAND_SETTLE_MS, &cancel) {
+                    return;
+                }
+                if !write_pty_bytes(&input, &cancel, b"\r") {
+                    return;
+                }
+                // 3. Allow Models & Quota panel to refresh quota and invoke statusLine,
+                //    then press Esc to return to a clean idle prompt.
+                if !sleep_interruptible(USAGE_PANEL_CLOSE_DELAY_MS, &cancel) {
+                    return;
+                }
+                let _ = write_pty_bytes(&input, &cancel, b"\x1b");
+            });
+        if spawned.is_err() {
+            self.usage_refresh_in_flight.store(false, Ordering::Release);
+            return Err(windows::core::Error::from_hresult(E_HANDLE));
+        }
+        Ok(true)
     }
 
     fn try_graceful_exit(&mut self) {
         if !self.is_alive() {
             return;
         }
-        let (Some(proc_handle), Some(input_write)) =
-            (self.process.as_ref(), self.pty_input_write.as_mut())
-        else {
+        let Some(ref proc_handle) = self.process else {
             return;
         };
         let proc_raw = proc_handle.raw();
+        let Ok(mut guard) = self.pty_input_write.lock() else {
+            return;
+        };
+        let Some(ref mut input_write) = *guard else {
+            return;
+        };
         let _ = input_write.write_all(&[0x03_u8]);
         let _ = input_write.flush();
         if unsafe { WaitForSingleObject(proc_raw, GRACEFUL_STOP_FIRST_WAIT_MS) } == WAIT_OBJECT_0 {
@@ -237,6 +321,8 @@ impl HostedAgy {
     }
 
     fn shutdown(&mut self) {
+        // 0. Cancel any in-flight `/usage` writer so it stops touching PTY stdin.
+        self.cancel.store(true, Ordering::Release);
         // 1. Attempt a brief graceful exit (Ctrl+C via PTY stdin) before hard termination so
         //    agy can flush session/state files cleanly.
         self.try_graceful_exit();
@@ -244,8 +330,10 @@ impl HostedAgy {
         self.job = None;
         // 3. Closing the PseudoConsole releases conhost and causes pty_output_read to hit EOF.
         self.pty = None;
-        // 4. Close our write end of PTY stdin.
-        self.pty_input_write = None;
+        // 4. Close our write end of PTY stdin under the mutex so no writer can use-after-close.
+        if let Ok(mut guard) = self.pty_input_write.lock() {
+            *guard = None;
+        }
         // 5. Reap process handle with a bounded wait.
         if let Some(proc_handle) = self.process.take() {
             unsafe {
@@ -336,14 +424,14 @@ impl GeminiHost {
         self.session.take()
     }
 
-    pub(crate) fn nudge_statusline(&mut self) -> windows::core::Result<()> {
+    pub(crate) fn trigger_usage_refresh(&mut self) -> windows::core::Result<bool> {
         if !self.is_running() {
             return Err(windows::core::Error::from_hresult(E_HANDLE));
         }
         let Some(ref mut session) = self.session else {
             return Err(windows::core::Error::from_hresult(E_HANDLE));
         };
-        session.nudge_statusline()
+        session.trigger_usage_refresh()
     }
 
     pub fn stop(&mut self) {
@@ -581,14 +669,15 @@ fn spawn_hosted_agy(agy_exe: &Path, config: &AgyHostConfig) -> Result<HostedAgy,
     Ok(HostedAgy {
         job: Some(job),
         pty: Some(pty),
-        pty_input_write: Some(pty_input_write),
+        pty_input_write: Arc::new(Mutex::new(Some(pty_input_write))),
+        cancel: Arc::new(AtomicBool::new(false)),
+        usage_refresh_in_flight: Arc::new(AtomicBool::new(false)),
         process: Some(process_handle),
         drain_thread: Some(drain_thread),
         #[cfg(test)]
         captured_output,
         pid,
         started_at: Instant::now(),
-        cols_alt: false,
     })
 }
 
@@ -986,7 +1075,7 @@ mod tests {
     }
 
     #[test]
-    fn hosted_conpty_nudge_alternates_width_and_detects_exit_code_259() {
+    fn hosted_conpty_usage_refresh_coalesces_and_detects_exit_code_259() {
         let mut pty_in_read = HANDLE::default();
         let mut pty_in_write = HANDLE::default();
         unsafe { CreatePipe(&mut pty_in_read, &mut pty_in_write, None, 0).unwrap() };
@@ -1022,8 +1111,8 @@ mod tests {
         let attr_list = ProcThreadAttrList::new_with_pseudoconsole(pty.0).unwrap();
         let startup_info = build_conpty_startup_info(attr_list.ptr);
 
-        // Exit with 259 (STILL_ACTIVE) after a short pause so we can verify both alternating
-        // resize while alive and WaitForSingleObject exit detection after exit code 259.
+        // Exit with 259 (STILL_ACTIVE) after a short pause so we can verify both in-flight
+        // coalescing while alive and WaitForSingleObject exit detection after exit code 259.
         let mut cmd_wide = wide0("cmd.exe /C ping -n 2 127.0.0.1 >nul & exit /b 259");
         let mut proc_info = PROCESS_INFORMATION::default();
         unsafe {
@@ -1052,20 +1141,20 @@ mod tests {
         let mut hosted = HostedAgy {
             job: Some(job),
             pty: Some(pty),
-            pty_input_write: Some(pty_input_write),
+            pty_input_write: Arc::new(Mutex::new(Some(pty_input_write))),
+            cancel: Arc::new(AtomicBool::new(false)),
+            usage_refresh_in_flight: Arc::new(AtomicBool::new(false)),
             process: Some(process_handle),
             drain_thread: Some(drain_thread),
-            captured_output: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            captured_output: Arc::new(Mutex::new(Vec::new())),
             pid: proc_info.dwProcessId,
             started_at: Instant::now(),
-            cols_alt: false,
         };
 
         assert!(hosted.is_alive());
-        hosted.nudge_statusline().unwrap();
-        assert!(hosted.cols_alt);
-        hosted.nudge_statusline().unwrap();
-        assert!(!hosted.cols_alt);
+        assert!(hosted.trigger_usage_refresh().unwrap());
+        // Overlapping trigger while sequence is in flight is cleanly skipped.
+        assert!(!hosted.trigger_usage_refresh().unwrap());
 
         let proc_raw = hosted.process.as_ref().unwrap().raw();
         unsafe {
@@ -1073,7 +1162,7 @@ mod tests {
         }
         // Exit code 259 (STILL_ACTIVE) must NOT fool is_alive().
         assert!(!hosted.is_alive());
-        assert!(hosted.nudge_statusline().is_err());
+        assert!(hosted.trigger_usage_refresh().is_err());
         hosted.shutdown();
     }
 }

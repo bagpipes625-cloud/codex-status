@@ -76,12 +76,16 @@ impl QuotaWindow {
     }
 
     pub fn is_cache_valid(&self, now: i64, fetched_at: i64) -> bool {
+        self.is_display_valid(now, fetched_at, false)
+    }
+
+    pub fn is_display_valid(&self, now: i64, fetched_at: i64, is_live: bool) -> bool {
         if self.is_unused(now) {
-            return now.saturating_sub(fetched_at) < 15 * 60;
+            return is_live || now.saturating_sub(fetched_at) < 15 * 60;
         }
         match self.resets_at {
             Some(reset) => reset > now,
-            None => now.saturating_sub(fetched_at) < 15 * 60,
+            None => is_live || now.saturating_sub(fetched_at) < 15 * 60,
         }
     }
 }
@@ -274,7 +278,10 @@ impl DisplayState {
     pub fn quota_window(&self, kind: QuotaKind) -> Option<&QuotaWindow> {
         let snapshot = self.snapshot.as_ref()?;
         let window = snapshot.quota_window(kind)?;
-        window.is_cache_valid(Utc::now().timestamp(), snapshot.fetched_at).then_some(window)
+        let is_live = self.refresh_state == RefreshState::Live;
+        window
+            .is_display_valid(Utc::now().timestamp(), snapshot.fetched_at, is_live)
+            .then_some(window)
     }
 
     pub fn quota_percent(&self, kind: QuotaKind) -> Option<u8> {
@@ -851,5 +858,40 @@ mod tests {
             resets_at: None,
         };
         assert!(!short.is_unused(200));
+    }
+
+    #[test]
+    fn live_unused_windows_remain_visible_across_multi_hour_idle() {
+        let fetched_at = 1_000;
+        let hours_later = fetched_at + 6 * 3600;
+        for window_minutes in [SESSION_MINUTES, WEEK_MINUTES] {
+            let unused = QuotaWindow {
+                used_percent: 0.0,
+                remaining_percent: 100.0,
+                window_minutes,
+                resets_at: None,
+            };
+            assert!(unused.is_display_valid(hours_later, fetched_at, true));
+            assert!(!unused.is_display_valid(hours_later, fetched_at, false));
+        }
+
+        let live_state = DisplayState::live(QuotaSnapshot {
+            weekly: Some(QuotaWindow {
+                used_percent: 0.0,
+                remaining_percent: 100.0,
+                window_minutes: WEEK_MINUTES,
+                resets_at: None,
+            }),
+            session: Some(QuotaWindow {
+                used_percent: 0.0,
+                remaining_percent: 100.0,
+                window_minutes: SESSION_MINUTES,
+                resets_at: None,
+            }),
+            account: AccountSummary::default(),
+            fetched_at: 1,
+        });
+        assert_eq!(live_state.quota_percent(QuotaKind::FiveHour), Some(100));
+        assert_eq!(live_state.quota_percent(QuotaKind::Weekly), Some(100));
     }
 }
