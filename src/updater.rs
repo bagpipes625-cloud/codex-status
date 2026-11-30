@@ -24,10 +24,9 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, CreateProcessW, GetExitCodeProcess, OpenProcess, PROCESS_CREATION_FLAGS,
-    PROCESS_INFORMATION, PROCESS_SYNCHRONIZE, STARTF_USESHOWWINDOW, STARTUPINFOW,
-    WaitForSingleObject,
+    PROCESS_INFORMATION, PROCESS_SYNCHRONIZE, STARTUPINFOW, WaitForSingleObject,
 };
-use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW, SW_HIDE};
+use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW};
 use windows::core::{HRESULT, PCWSTR, PWSTR, w};
 
 const RELEASE_API: &str =
@@ -545,7 +544,7 @@ fn show_update_recovery_error(
             None,
             PCWSTR(message.as_ptr()),
             w!("CodexStatus update failed"),
-            MB_OK | MB_ICONERROR,
+            MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
         );
     }
 }
@@ -712,12 +711,11 @@ impl Drop for SpawnedProcess {
 }
 
 fn build_hidden_startup_info() -> STARTUPINFOW {
-    STARTUPINFOW {
-        cb: size_of::<STARTUPINFOW>() as u32,
-        dwFlags: STARTF_USESHOWWINDOW,
-        wShowWindow: SW_HIDE.0 as u16,
-        ..Default::default()
-    }
+    // CodexStatus is a GUI subsystem executable (`windows_subsystem = "windows"`), so it
+    // never allocates a console window. Leaving `dwFlags` empty avoids forcing fallback
+    // `MessageBoxW` error dialogs into `SW_HIDE`, while `CREATE_NO_WINDOW` still suppresses
+    // console windows for any console helper.
+    STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, ..Default::default() }
 }
 
 fn append_quoted_windows_arg(buffer: &mut OsString, arg: &OsStr) {
@@ -764,8 +762,8 @@ fn build_hidden_command_line(program: &Path, args: &[&OsStr]) -> OsString {
     cmd
 }
 
-/// Spawns an update helper or restarted executable completely windowless:
-/// explicit `STARTF_USESHOWWINDOW + SW_HIDE`, `CREATE_NO_WINDOW`, and zero handle inheritance.
+/// Spawns an update helper or restarted executable without console windows or handle inheritance:
+/// explicit `CREATE_NO_WINDOW`, `bInheritHandles = false`, and safe `CreateProcessW` arg quoting.
 fn spawn_hidden_process(program: &Path, args: &[&OsStr]) -> io::Result<SpawnedProcess> {
     let app_wide = wide0(program.as_os_str());
     let mut cmd_wide = wide0(build_hidden_command_line(program, args));
@@ -1053,11 +1051,11 @@ mod tests {
     }
 
     #[test]
-    fn hidden_process_launch_sets_sw_hide_and_create_no_window() {
+    fn hidden_process_launch_sets_create_no_window_without_hiding_fallback_dialogs() {
         let startup = build_hidden_startup_info();
         assert_eq!(startup.cb, size_of::<STARTUPINFOW>() as u32);
-        assert_eq!(startup.dwFlags, STARTF_USESHOWWINDOW);
-        assert_eq!(startup.wShowWindow, SW_HIDE.0 as u16);
+        assert_eq!(startup.dwFlags.0, 0);
+        assert_eq!(startup.wShowWindow, 0);
         assert_eq!(HIDDEN_PROCESS_CREATION_FLAGS, CREATE_NO_WINDOW);
 
         let cmd = build_hidden_command_line(

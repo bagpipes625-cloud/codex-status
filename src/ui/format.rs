@@ -207,12 +207,22 @@ pub(super) fn claude_summary_rows(state: &DisplayState, locale: Locale) -> Claud
     let now = chrono::Utc::now().timestamp();
     let is_live = state.refresh_state == crate::model::RefreshState::Live;
     let summarize = |window: Option<&QuotaWindow>, fetched_at: i64| -> ClaudeWindowSummary {
-        match window.filter(|w| w.is_display_valid(now, fetched_at, is_live)) {
-            Some(w) => ClaudeWindowSummary {
+        let Some(w) = window else {
+            return ClaudeWindowSummary { percent: None, reset_hint: "--".to_owned() };
+        };
+        if is_live && w.resets_at.is_some_and(|reset| reset <= now) {
+            return ClaudeWindowSummary {
+                percent: Some(100),
+                reset_hint: locale.text("Unused", "未使用").to_owned(),
+            };
+        }
+        if w.is_display_valid(now, fetched_at, is_live) {
+            ClaudeWindowSummary {
                 percent: Some(w.display_percent()),
                 reset_hint: claude_reset_hint(w, now, locale),
-            },
-            None => ClaudeWindowSummary { percent: None, reset_hint: "--".to_owned() },
+            }
+        } else {
+            ClaudeWindowSummary { percent: None, reset_hint: "--".to_owned() }
         }
     };
     let Some(snapshot) = state.snapshot.as_ref() else {
@@ -790,5 +800,46 @@ mod tests {
         assert_eq!(offline_no_time.primary, "Offline");
         assert_eq!(offline_no_time.tone, HeaderStatusTone::Offline);
         assert_eq!(offline_no_time.secondary, None);
+    }
+
+    #[test]
+    fn claude_live_expired_window_rolls_immediately_to_unused_without_dash_flicker() {
+        let now = chrono::Utc::now().timestamp();
+        let state = DisplayState::live(QuotaSnapshot {
+            weekly: Some(QuotaWindow {
+                used_percent: 20.0,
+                remaining_percent: 80.0,
+                window_minutes: WEEK_MINUTES,
+                resets_at: Some(now + 86_400),
+            }),
+            session: Some(QuotaWindow {
+                used_percent: 30.0,
+                remaining_percent: 70.0,
+                window_minutes: SESSION_MINUTES,
+                resets_at: Some(now - 5),
+            }),
+            account: AccountSummary {
+                claude_quotas: Some(SecondaryQuotas {
+                    five_hour: Some(QuotaWindow {
+                        used_percent: 45.0,
+                        remaining_percent: 55.0,
+                        window_minutes: SESSION_MINUTES,
+                        resets_at: Some(now - 5),
+                    }),
+                    weekly: Some(QuotaWindow {
+                        used_percent: 15.0,
+                        remaining_percent: 85.0,
+                        window_minutes: WEEK_MINUTES,
+                        resets_at: Some(now + 86_400),
+                    }),
+                }),
+                ..AccountSummary::default()
+            },
+            fetched_at: now - 60,
+        });
+        let rows = claude_summary_rows(&state, Locale::Chinese);
+        assert_eq!(rows.five_hour.percent, Some(100));
+        assert_eq!(rows.five_hour.reset_hint, "未使用");
+        assert_eq!(rows.weekly.percent, Some(85));
     }
 }

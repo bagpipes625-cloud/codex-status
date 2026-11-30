@@ -77,6 +77,7 @@ impl AppState {
         diagnostic("tray:render");
         let dpi = unsafe { GetDpiForSystem().max(96) };
         let size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi).max(16) as u32 };
+        self.roll_gemini_live_expired_windows(Utc::now().timestamp());
         let quota_state = self.current_tray_quota_state();
         let display = &self.active_slot().display;
         let icon = match create_icon(

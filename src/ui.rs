@@ -12,7 +12,7 @@ use windows::Win32::Graphics::Gdi::{
     DeleteObject, EndPaint, HGDIOBJ, PAINTSTRUCT, SRCCOPY, SelectObject, SetWindowRgn,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, MB_ICONERROR, MB_OK, MESSAGEBOX_STYLE, MessageBoxW,
+    GetClientRect, MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MESSAGEBOX_STYLE, MessageBoxW,
 };
 use windows::core::{PCWSTR, w};
 
@@ -127,7 +127,7 @@ pub fn show_fatal_error(message: &str) {
             None,
             PCWSTR(body.as_ptr()),
             w!("AgentStatus"),
-            MESSAGEBOX_STYLE(MB_OK.0 | MB_ICONERROR.0),
+            MESSAGEBOX_STYLE(MB_OK.0 | MB_ICONERROR.0 | MB_SETFOREGROUND.0),
         );
     }
 }

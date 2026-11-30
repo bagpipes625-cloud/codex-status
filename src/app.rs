@@ -229,6 +229,38 @@ fn resolve_gemini_host_presence(
     }
 }
 
+/// Preserves an existing valid Gemini snapshot when the host is flagged unresponsive so the
+/// card never blanks out; only the top-right header indicates the red Offline/unresponsive state.
+fn resolve_gemini_local_fetch_result(
+    fetched: Result<AppServerSnapshot, AppServerFailure>,
+    host_starting: bool,
+    host_unresponsive: bool,
+) -> Result<AppServerSnapshot, AppServerFailure> {
+    if fetched.is_err() && host_starting {
+        return Err(AppServerFailure {
+            error: crate::app_server::AppServerError::Rpc {
+                method: "gemini/local",
+                message: "Waiting for built-in agy initial sync".to_owned(),
+            },
+            account_key: None,
+            token_usage: None,
+        });
+    }
+    if fetched.is_err() && host_unresponsive {
+        return Err(AppServerFailure {
+            error: crate::app_server::AppServerError::Rpc {
+                method: "gemini/local",
+                message:
+                    "Built-in agy statusLine is unresponsive; restart built-in agy from the tray menu"
+                        .to_owned(),
+            },
+            account_key: None,
+            token_usage: None,
+        });
+    }
+    fetched
+}
+
 fn gemini_refresh_animation_active(
     host_starting: bool,
     pending_sync: bool,
@@ -875,6 +907,7 @@ unsafe extern "system" fn flyout_window_proc(
         match message {
             WM_PAINT if !state_ptr.is_null() => {
                 let state = &mut *state_ptr;
+                state.roll_gemini_live_expired_windows(Utc::now().timestamp());
                 let gemini_status = state.gemini_header_status();
                 let history = state.history_view();
                 let full_history_render = ui::paint_card(
@@ -1454,8 +1487,11 @@ impl AppState {
                             .stack_size(128 * 1024)
                             .spawn(move || drop(old));
                     }
+                    let started_unix =
+                        host.started_unix().unwrap_or_else(|| Utc::now().timestamp());
                     self.gemini_scheduler.on_host_started(
                         Instant::now(),
+                        started_unix,
                         crate::gemini::detect_orca_activity_mtime(),
                     );
                     self.start_gemini_fast_sync();
@@ -1514,6 +1550,9 @@ impl AppState {
         }
         let baseline = self.current_gemini_updated_at();
         self.gemini_scheduler.observe_quota_updated_at(baseline);
+        if !self.gemini_scheduler.is_tui_ready() {
+            return;
+        }
         let dispatched = self
             .gemini_host
             .as_mut()
@@ -1592,6 +1631,8 @@ impl AppState {
         if force && self.settings.provider == ProviderKind::Gemini {
             let now = Instant::now();
             if self.gemini_host_running() {
+                let updated_at = self.current_gemini_updated_at();
+                self.gemini_scheduler.observe_quota_updated_at(updated_at);
                 if self.gemini_scheduler.can_trigger_manual_refresh(now) {
                     self.trigger_gemini_usage_refresh();
                 }
@@ -1616,26 +1657,12 @@ impl AppState {
         }
         self.gemini_scheduler.observe_quota_updated_at(updated_at);
         let quota_path = self.gemini_quota_path();
-        let mut result = crate::gemini::fetch(&quota_path, status);
-        if result.is_err() && self.gemini_host_starting {
-            result = Err(AppServerFailure {
-                error: crate::app_server::AppServerError::Rpc {
-                    method: "gemini/local",
-                    message: "Waiting for built-in agy initial sync".to_owned(),
-                },
-                account_key: None,
-                token_usage: None,
-            });
-        } else if self.gemini_scheduler.is_unresponsive() && self.gemini_host_running() {
-            result = Err(AppServerFailure {
-                error: crate::app_server::AppServerError::Rpc {
-                    method: "gemini/local",
-                    message: "Built-in agy statusLine is unresponsive; restart built-in agy from the tray menu".to_owned(),
-                },
-                account_key: None,
-                token_usage: None,
-            });
-        }
+        let fetched = crate::gemini::fetch(&quota_path, status);
+        let result = resolve_gemini_local_fetch_result(
+            fetched,
+            self.gemini_host_starting,
+            self.gemini_scheduler.is_unresponsive() && self.gemini_host_running(),
+        );
         self.finish_refresh(RefreshOutcome::from_fetch(ProviderKind::Gemini, result));
     }
 
@@ -1811,19 +1838,24 @@ impl AppState {
         }
     }
 
+    pub(super) fn roll_gemini_live_expired_windows(&mut self, now: i64) -> bool {
+        if self.settings.provider != ProviderKind::Gemini || !self.gemini_host_running() {
+            return false;
+        }
+        let display = &mut self.slot_mut(ProviderKind::Gemini).display;
+        display.refresh_state == RefreshState::Live
+            && display.snapshot.as_mut().is_some_and(|snapshot| {
+                crate::gemini::roll_expired_windows_to_unused(snapshot, now)
+            })
+    }
+
     fn refresh_time_sensitive_state(&mut self) {
         let now = Utc::now().timestamp();
         if self.settings.provider == ProviderKind::Gemini {
-            if self.gemini_host_running() {
-                let display = &mut self.slot_mut(ProviderKind::Gemini).display;
-                if display.refresh_state == RefreshState::Live
-                    && let Some(ref mut snapshot) = display.snapshot
-                    && crate::gemini::roll_expired_windows_to_unused(snapshot, now)
-                {
-                    let _ = self.update_tray(false);
-                    unsafe {
-                        let _ = InvalidateRect(Some(self.flyout), None, false);
-                    }
+            if self.roll_gemini_live_expired_windows(now) {
+                let _ = self.update_tray(false);
+                unsafe {
+                    let _ = InvalidateRect(Some(self.flyout), None, false);
                 }
             }
         } else {
@@ -2304,5 +2336,20 @@ mod tests {
             pulse_until,
             now + GEMINI_COOLDOWN_PULSE_DURATION,
         ));
+    }
+
+    #[test]
+    fn gemini_unresponsive_preserves_valid_snapshot_while_header_shows_offline() {
+        let snapshot = AppServerSnapshot {
+            quota: display_with_quotas(Some(93), Some(97)).snapshot.unwrap(),
+            token_usage: None,
+            account_key: Some("gemini:abc".to_owned()),
+            supplement_allowed: false,
+        };
+        let resolved = resolve_gemini_local_fetch_result(Ok(snapshot.clone()), false, true)
+            .expect("valid snapshot must be preserved when unresponsive");
+        assert_eq!(resolved.quota, snapshot.quota);
+        assert_eq!(resolved.account_key, snapshot.account_key);
+        assert_eq!(resolve_gemini_host_presence(true, false, true), GeminiHostPresence::Offline);
     }
 }

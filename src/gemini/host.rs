@@ -2,11 +2,13 @@
 //!
 //! Launches `agy.exe --settings <temp_settings.json>` inside a windowless Windows
 //! Pseudo Console (ConPTY) with a kill-on-close `JobObject`, draining PTY output
-//! on a lightweight background thread while receiving quota updates passively via
-//! the official `statusLine` command bridge.
+//! on a lightweight background thread. Quota refreshes are driven by the official
+//! `statusLine` command bridge and on-demand humanized `/usage` + smart `Esc`
+//! keystroke sequences (zero LLM tokens).
 
 use crate::settings::write_json_atomic;
-use crate::winutil::wide0;
+use crate::winutil::{JitterRng, wide0};
+use chrono::Utc;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::{OsString, c_void};
@@ -16,10 +18,10 @@ use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 use windows::Win32::Foundation::{
     CloseHandle, E_HANDLE, GlobalFree, HANDLE, HGLOBAL, WAIT_OBJECT_0,
 };
@@ -50,6 +52,8 @@ const PTY_ROWS: i16 = 30;
 const GRACEFUL_STOP_FIRST_WAIT_MS: u32 = 150;
 const GRACEFUL_STOP_SECOND_WAIT_MS: u32 = 650;
 const PROCESS_STOP_WAIT_MS: u32 = 2_000;
+const USAGE_ESC_TO_CLEAR_MIN_MS: u64 = 60;
+const USAGE_ESC_TO_CLEAR_MAX_MS: u64 = 120;
 const USAGE_CLEAR_SETTLE_MIN_MS: u64 = 80;
 const USAGE_CLEAR_SETTLE_MAX_MS: u64 = 160;
 const USAGE_CHAR_DELAY_MIN_MS: u64 = 50;
@@ -63,10 +67,9 @@ const USAGE_FALLBACK_CLOSE_MIN_MS: u64 = 8_000;
 const USAGE_FALLBACK_CLOSE_MAX_MS: u64 = 12_000;
 const USAGE_SLEEP_SLICE_MS: u64 = 100;
 
-static KEYSTROKE_RNG_COUNTER: AtomicU64 = AtomicU64::new(1);
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct UsageKeystrokeTiming {
+    esc_to_clear_ms: u64,
     clear_settle_ms: u64,
     char_delays_ms: [u64; 5],
     enter_delay_ms: u64,
@@ -76,43 +79,34 @@ struct UsageKeystrokeTiming {
 
 impl UsageKeystrokeTiming {
     fn random() -> Self {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-        let count = KEYSTROKE_RNG_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let pid = u64::from(std::process::id());
-        let addr = (&raw const count) as usize as u64;
-        let seed = (nanos as u64)
-            ^ ((nanos >> 64) as u64).rotate_left(19)
-            ^ pid.rotate_left(29)
-            ^ addr.rotate_left(11)
-            ^ count.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        Self::from_seed(seed)
+        Self::from_rng(&mut JitterRng::new())
     }
 
+    #[cfg(test)]
     fn from_seed(seed: u64) -> Self {
-        let mut state = if seed == 0 { 0xD1B5_4A32_D192_ED03 } else { seed };
-        let mut next_range = |min: u64, max: u64| -> u64 {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            if state == 0 {
-                state = 0xD1B5_4A32_D192_ED03;
-            }
-            min + (state % (max - min + 1))
-        };
-        let clear_settle_ms = next_range(USAGE_CLEAR_SETTLE_MIN_MS, USAGE_CLEAR_SETTLE_MAX_MS);
+        Self::from_rng(&mut JitterRng::from_seed(seed))
+    }
+
+    fn from_rng(rng: &mut JitterRng) -> Self {
+        let esc_to_clear_ms =
+            rng.next_range_inclusive(USAGE_ESC_TO_CLEAR_MIN_MS, USAGE_ESC_TO_CLEAR_MAX_MS);
+        let clear_settle_ms =
+            rng.next_range_inclusive(USAGE_CLEAR_SETTLE_MIN_MS, USAGE_CLEAR_SETTLE_MAX_MS);
         let char_delays_ms = [
-            next_range(USAGE_CHAR_DELAY_MIN_MS, USAGE_CHAR_DELAY_MAX_MS),
-            next_range(USAGE_CHAR_DELAY_MIN_MS, USAGE_CHAR_DELAY_MAX_MS),
-            next_range(USAGE_CHAR_DELAY_MIN_MS, USAGE_CHAR_DELAY_MAX_MS),
-            next_range(USAGE_CHAR_DELAY_MIN_MS, USAGE_CHAR_DELAY_MAX_MS),
-            next_range(USAGE_CHAR_DELAY_MIN_MS, USAGE_CHAR_DELAY_MAX_MS),
+            rng.next_range_inclusive(USAGE_CHAR_DELAY_MIN_MS, USAGE_CHAR_DELAY_MAX_MS),
+            rng.next_range_inclusive(USAGE_CHAR_DELAY_MIN_MS, USAGE_CHAR_DELAY_MAX_MS),
+            rng.next_range_inclusive(USAGE_CHAR_DELAY_MIN_MS, USAGE_CHAR_DELAY_MAX_MS),
+            rng.next_range_inclusive(USAGE_CHAR_DELAY_MIN_MS, USAGE_CHAR_DELAY_MAX_MS),
+            rng.next_range_inclusive(USAGE_CHAR_DELAY_MIN_MS, USAGE_CHAR_DELAY_MAX_MS),
         ];
-        let enter_delay_ms = next_range(USAGE_ENTER_DELAY_MIN_MS, USAGE_ENTER_DELAY_MAX_MS);
-        let post_update_close_delay_ms =
-            next_range(USAGE_POST_UPDATE_CLOSE_MIN_MS, USAGE_POST_UPDATE_CLOSE_MAX_MS);
+        let enter_delay_ms =
+            rng.next_range_inclusive(USAGE_ENTER_DELAY_MIN_MS, USAGE_ENTER_DELAY_MAX_MS);
+        let post_update_close_delay_ms = rng
+            .next_range_inclusive(USAGE_POST_UPDATE_CLOSE_MIN_MS, USAGE_POST_UPDATE_CLOSE_MAX_MS);
         let fallback_close_timeout_ms =
-            next_range(USAGE_FALLBACK_CLOSE_MIN_MS, USAGE_FALLBACK_CLOSE_MAX_MS);
+            rng.next_range_inclusive(USAGE_FALLBACK_CLOSE_MIN_MS, USAGE_FALLBACK_CLOSE_MAX_MS);
         Self {
+            esc_to_clear_ms,
             clear_settle_ms,
             char_delays_ms,
             enter_delay_ms,
@@ -260,6 +254,7 @@ pub(crate) struct HostedAgy {
     captured_output: Arc<Mutex<Vec<u8>>>,
     pid: u32,
     started_at: Instant,
+    started_unix: i64,
 }
 
 struct InFlightGuard(Arc<AtomicBool>);
@@ -391,8 +386,15 @@ impl HostedAgy {
             .spawn(move || {
                 let _guard = InFlightGuard(in_flight);
                 let baseline_mtime = quota_file_mtime(&quota_path);
-                // 1. Esc (dismiss any open panel/completion) + Ctrl+U (clear any stray input).
-                if !write_pty_bytes(&input, &cancel, b"\x1b\x15") {
+                // 1. Esc (dismiss any open panel/completion), pause 60–120 ms so terminals do not
+                //    parse Esc+Ctrl+U as Alt+Ctrl+U, then Ctrl+U (clear any stray input).
+                if !write_pty_bytes(&input, &cancel, b"\x1b") {
+                    return;
+                }
+                if !sleep_interruptible(timing.esc_to_clear_ms, &cancel) {
+                    return;
+                }
+                if !write_pty_bytes(&input, &cancel, b"\x15") {
                     return;
                 }
                 if !sleep_interruptible(timing.clear_settle_ms, &cancel) {
@@ -530,6 +532,10 @@ impl GeminiHost {
         if self.is_running() { self.session.as_ref().map(|s| s.pid) } else { None }
     }
 
+    pub fn started_unix(&self) -> Option<i64> {
+        self.session.as_ref().map(|s| s.started_unix)
+    }
+
     #[cfg(test)]
     pub(crate) fn is_usage_refresh_in_flight(&self) -> bool {
         self.session.as_ref().is_some_and(|s| s.usage_refresh_in_flight.load(Ordering::Acquire))
@@ -587,12 +593,6 @@ impl GeminiHost {
     pub fn stop(&mut self) {
         self.session = None;
     }
-
-    #[allow(dead_code)]
-    pub fn restart(&mut self) -> Result<(), HostError> {
-        self.stop();
-        self.start()
-    }
 }
 
 pub(crate) fn spawn_hosted_agy_from_config(config: &AgyHostConfig) -> Result<HostedAgy, HostError> {
@@ -607,8 +607,6 @@ impl Drop for GeminiHost {
 }
 
 const LEGACY_BRIDGE_SCRIPT_NAME: &str = "bridge.cmd";
-const ENV_BRIDGE_EXE: &str = "CODEX_STATUS_BRIDGE_EXE";
-const ENV_QUOTA_PATH: &str = "CODEX_STATUS_QUOTA_PATH";
 const ENV_BRIDGE_CMD: &str = "CODEX_STATUS_BRIDGE_CMD";
 // Single quote-free ASCII token so agy's `cmd /C <command>` launcher never escapes `"`
 // into `\"` (Go/Rust Windows arg escaping) and never triggers `cmd /C` outer-quote stripping.
@@ -804,6 +802,7 @@ fn spawn_hosted_agy(agy_exe: &Path, config: &AgyHostConfig) -> Result<HostedAgy,
         }
     };
 
+    let started_unix = Utc::now().timestamp();
     let resume_res = unsafe { ResumeThread(thread_handle.raw()) };
     if resume_res == u32::MAX {
         let err = windows::core::Error::from_thread();
@@ -829,6 +828,7 @@ fn spawn_hosted_agy(agy_exe: &Path, config: &AgyHostConfig) -> Result<HostedAgy,
         captured_output,
         pid,
         started_at: Instant::now(),
+        started_unix,
     })
 }
 
@@ -864,14 +864,6 @@ fn build_child_environment(config: &AgyHostConfig) -> Vec<u16> {
     );
     // Pass Unicode paths via UTF-16 environment block so `%CODEX_STATUS_BRIDGE_CMD%` works with
     // spaces/CJK paths without a temporary `bridge.cmd` or literal quotes in `statusLine.command`.
-    vars.insert(
-        ENV_BRIDGE_EXE.to_owned(),
-        (OsString::from(ENV_BRIDGE_EXE), config.bridge_exe.as_os_str().to_os_string()),
-    );
-    vars.insert(
-        ENV_QUOTA_PATH.to_owned(),
-        (OsString::from(ENV_QUOTA_PATH), config.quota_path.as_os_str().to_os_string()),
-    );
     vars.insert(
         ENV_BRIDGE_CMD.to_owned(),
         (OsString::from(ENV_BRIDGE_CMD), build_bridge_command_env_value(config)),
@@ -1092,6 +1084,7 @@ pub(super) fn normalize_proxy_server(raw: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::UNIX_EPOCH;
 
     #[test]
     fn conpty_captures_simple_command_output() {
@@ -1197,14 +1190,6 @@ mod tests {
             .filter(|slice| !slice.is_empty())
             .map(String::from_utf16_lossy)
             .collect();
-        assert!(
-            entries.iter().any(|e| e == &format!("{ENV_BRIDGE_EXE}={}", bridge_exe.display())),
-            "missing {ENV_BRIDGE_EXE} in child environment"
-        );
-        assert!(
-            entries.iter().any(|e| e == &format!("{ENV_QUOTA_PATH}={}", quota_path.display())),
-            "missing {ENV_QUOTA_PATH} in child environment"
-        );
         let expected_bridge_cmd = format!(
             "{ENV_BRIDGE_CMD}=\"{}\" --statusline-bridge \"{}\"",
             bridge_exe.display(),
@@ -1213,6 +1198,14 @@ mod tests {
         assert!(
             entries.iter().any(|e| e == &expected_bridge_cmd),
             "missing {ENV_BRIDGE_CMD} in child environment"
+        );
+        assert!(
+            !entries.iter().any(|e| e.starts_with("CODEX_STATUS_BRIDGE_EXE=")),
+            "redundant CODEX_STATUS_BRIDGE_EXE should not be injected"
+        );
+        assert!(
+            !entries.iter().any(|e| e.starts_with("CODEX_STATUS_QUOTA_PATH=")),
+            "redundant CODEX_STATUS_QUOTA_PATH should not be injected"
         );
     }
 
@@ -1301,6 +1294,7 @@ mod tests {
             captured_output: Arc::new(Mutex::new(Vec::new())),
             pid: proc_info.dwProcessId,
             started_at: Instant::now(),
+            started_unix: Utc::now().timestamp(),
         };
 
         assert!(hosted.is_alive());
@@ -1320,11 +1314,16 @@ mod tests {
 
     #[test]
     fn usage_keystroke_timing_stays_within_humanized_bounds_and_varies() {
+        let mut esc_delays = HashSet::new();
         let mut post_delays = HashSet::new();
         let mut fallback_caps = HashSet::new();
         let mut enter_delays = HashSet::new();
         for seed in 1_u64..=32 {
             let t = UsageKeystrokeTiming::from_seed(seed);
+            assert!(
+                (USAGE_ESC_TO_CLEAR_MIN_MS..=USAGE_ESC_TO_CLEAR_MAX_MS)
+                    .contains(&t.esc_to_clear_ms)
+            );
             assert!(
                 (USAGE_CLEAR_SETTLE_MIN_MS..=USAGE_CLEAR_SETTLE_MAX_MS)
                     .contains(&t.clear_settle_ms)
@@ -1343,10 +1342,12 @@ mod tests {
                 (USAGE_FALLBACK_CLOSE_MIN_MS..=USAGE_FALLBACK_CLOSE_MAX_MS)
                     .contains(&t.fallback_close_timeout_ms)
             );
+            esc_delays.insert(t.esc_to_clear_ms);
             post_delays.insert(t.post_update_close_delay_ms);
             fallback_caps.insert(t.fallback_close_timeout_ms);
             enter_delays.insert(t.enter_delay_ms);
         }
+        assert!(esc_delays.len() > 1, "Esc-to-Ctrl+U delay should vary across seeds");
         assert!(post_delays.len() > 1, "post-update close delay should vary across seeds");
         assert!(fallback_caps.len() > 1, "fallback timeout should vary across seeds");
         assert!(enter_delays.len() > 1, "enter delay should vary across seeds");
