@@ -1548,9 +1548,10 @@ impl AppState {
         if self.settings.provider != ProviderKind::Gemini || !self.gemini_host_running() {
             return;
         }
+        let now = Instant::now();
         let baseline = self.current_gemini_updated_at();
         self.gemini_scheduler.observe_quota_updated_at(baseline);
-        if !self.gemini_scheduler.is_tui_ready() {
+        if !self.gemini_scheduler.is_tui_ready(now) {
             return;
         }
         let dispatched = self
@@ -1559,8 +1560,7 @@ impl AppState {
             .and_then(|host| host.trigger_usage_refresh().ok())
             .unwrap_or(false);
         if dispatched {
-            let newly_unresponsive =
-                self.gemini_scheduler.record_refresh_triggered(Instant::now(), baseline);
+            let newly_unresponsive = self.gemini_scheduler.record_refresh_triggered(now, baseline);
             self.gemini_cooldown_pulse_until = None;
             self.start_gemini_fast_sync();
             self.sync_gemini_refresh_animation();

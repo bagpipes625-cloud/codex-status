@@ -58,10 +58,13 @@ pub fn detect_activity_mtime_in(dir: &Path) -> Option<SystemTime> {
 ///   multi-agent activity cannot starve automatic refreshes.
 /// - Random cooldown (`8..=14 min`, `480..=840s`) between automatic `/usage` refreshes.
 /// - Manual refresh requires the host's initial statusLine frame (`updated_at >= host_started_unix`)
-///   and enforces a `30s` minimum cooldown aligned with the bridge write throttle.
+///   or a 30s post-start fallback (in case a `<30s` fast restart with unchanged quota is skipped
+///   by the 30s bridge write throttle), and enforces a `30s` minimum cooldown aligned with the
+///   bridge write throttle.
 #[derive(Debug, Clone)]
 pub struct ActivityRefreshScheduler {
     rng: JitterRng,
+    host_started_at: Option<Instant>,
     host_started_unix: Option<i64>,
     initial_frame_ready: bool,
     last_seen_activity: Option<SystemTime>,
@@ -93,6 +96,7 @@ impl ActivityRefreshScheduler {
     fn from_rng(rng: JitterRng) -> Self {
         Self {
             rng,
+            host_started_at: None,
             host_started_unix: None,
             initial_frame_ready: false,
             last_seen_activity: None,
@@ -111,6 +115,7 @@ impl ActivityRefreshScheduler {
     }
 
     pub fn reset(&mut self) {
+        self.host_started_at = None;
         self.host_started_unix = None;
         self.initial_frame_ready = false;
         self.last_seen_activity = None;
@@ -130,6 +135,7 @@ impl ActivityRefreshScheduler {
         initial_activity: Option<SystemTime>,
     ) {
         self.reset();
+        self.host_started_at = Some(now);
         self.host_started_unix = Some(host_started_unix);
         self.last_seen_activity = initial_activity;
         let cooldown = self.next_range_secs(ACTIVITY_COOLDOWN_MIN_SECS, ACTIVITY_COOLDOWN_MAX_SECS);
@@ -166,17 +172,22 @@ impl ActivityRefreshScheduler {
         });
     }
 
-    pub fn is_tui_ready(&self) -> bool {
+    pub fn is_tui_ready(&self, now: Instant) -> bool {
         self.initial_frame_ready
+            || self.host_started_at.is_some_and(|started| {
+                now.saturating_duration_since(started)
+                    >= Duration::from_secs(MANUAL_REFRESH_MIN_COOLDOWN_SECS)
+            })
     }
 
     pub fn should_trigger_activity_refresh(&self, now: Instant) -> bool {
-        self.pending_due_at.is_some_and(|due| now >= due)
+        self.is_tui_ready(now)
+            && self.pending_due_at.is_some_and(|due| now >= due)
             && self.cooldown_until.is_none_or(|c| now >= c)
     }
 
     pub fn can_trigger_manual_refresh(&self, now: Instant) -> bool {
-        self.initial_frame_ready && self.manual_cooldown_until.is_none_or(|c| now >= c)
+        self.is_tui_ready(now) && self.manual_cooldown_until.is_none_or(|c| now >= c)
     }
 
     pub fn observe_quota_updated_at(&mut self, updated_at: Option<i64>) {
@@ -982,17 +993,19 @@ mod tests {
         let mut sched = ActivityRefreshScheduler::with_seed(99);
         sched.on_host_started(start, host_started_unix, None);
 
-        // Before initial statusLine frame (`updated_at >= host_started_unix`), manual trigger is blocked
-        // even after the 30s cooldown, and stale pre-start timestamps do not unlock it.
-        assert!(!sched.is_tui_ready());
-        assert!(!sched.can_trigger_manual_refresh(start + Duration::from_secs(60)));
+        // Before initial statusLine frame (`updated_at >= host_started_unix`), TUI readiness is
+        // gated during the first 30s after startup, and stale pre-start timestamps do not unlock
+        // it early.
+        assert!(!sched.is_tui_ready(start));
+        assert!(!sched.is_tui_ready(start + Duration::from_secs(29)));
+        assert!(!sched.can_trigger_manual_refresh(start + Duration::from_secs(29)));
         sched.observe_quota_updated_at(Some(host_started_unix - 1));
-        assert!(!sched.is_tui_ready());
-        assert!(!sched.can_trigger_manual_refresh(start + Duration::from_secs(60)));
+        assert!(!sched.is_tui_ready(start + Duration::from_secs(29)));
+        assert!(!sched.can_trigger_manual_refresh(start + Duration::from_secs(29)));
 
-        // First fresh frame unlocks TUI readiness, still respecting the 30s manual cooldown.
+        // First fresh frame unlocks TUI readiness immediately, still respecting the 30s manual cooldown.
         sched.observe_quota_updated_at(Some(host_started_unix));
-        assert!(sched.is_tui_ready());
+        assert!(sched.is_tui_ready(start + Duration::from_secs(5)));
         assert!(!sched.can_trigger_manual_refresh(start + Duration::from_secs(29)));
         assert!(sched.can_trigger_manual_refresh(start + Duration::from_secs(30)));
 
@@ -1025,6 +1038,60 @@ mod tests {
         // when `pending_baseline_updated_at` is `None`.
         sched.observe_quota_updated_at(Some(1_200));
         assert!(!sched.is_unresponsive());
+    }
+
+    #[test]
+    fn activity_scheduler_fast_restart_throttled_first_frame_unblocks_after_30s() {
+        let suffix = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("codex-status-fast-restart-{suffix}"));
+        let path = dir.join("agy-quota.json");
+
+        // Previous host wrote agy-quota.json at t = 1_796_000_000.
+        let prev_write_unix = 1_796_000_000;
+        let first = parse_statusline_payload(&sample_statusline_json(), prev_write_unix).unwrap();
+        assert!(write_statusline_quota_throttled(&path, &first, prev_write_unix).unwrap());
+
+        // Host restarts 10s later (< 30s) and emits an identical first frame at +12s; the 30s
+        // bridge write throttle skips the write, leaving updated_at < host_started_unix.
+        let host_started_unix = prev_write_unix + 10;
+        let first_frame =
+            parse_statusline_payload(&sample_statusline_json(), host_started_unix + 2).unwrap();
+        assert!(
+            !write_statusline_quota_throttled(&path, &first_frame, host_started_unix + 2).unwrap()
+        );
+        let observed_updated_at = read_quota_updated_at(&path);
+        assert_eq!(observed_updated_at, Some(prev_write_unix));
+        assert!(observed_updated_at.unwrap() < host_started_unix);
+
+        let start = Instant::now();
+        let t0 = UNIX_EPOCH + Duration::from_secs(1_796_000_000);
+        let mut sched = ActivityRefreshScheduler::with_seed(123);
+        sched.on_host_started(start, host_started_unix, Some(t0));
+        sched.observe_quota_updated_at(observed_updated_at);
+
+        // Before 30s post-start: TUI gate still protects against premature keystrokes.
+        assert!(!sched.is_tui_ready(start));
+        assert!(!sched.is_tui_ready(start + Duration::from_secs(29)));
+        assert!(!sched.can_trigger_manual_refresh(start + Duration::from_secs(29)));
+        assert!(!sched.should_trigger_activity_refresh(start + Duration::from_secs(29)));
+
+        // At 30s post-start: fallback unlocks TUI readiness and manual refresh works.
+        let at_30s = start + Duration::from_secs(MANUAL_REFRESH_MIN_COOLDOWN_SECS);
+        assert!(sched.is_tui_ready(at_30s));
+        assert!(sched.can_trigger_manual_refresh(at_30s));
+        assert!(!sched.record_refresh_triggered(at_30s, observed_updated_at));
+        assert!(!sched.can_trigger_manual_refresh(at_30s + Duration::from_secs(29)));
+        assert!(sched.can_trigger_manual_refresh(at_30s + Duration::from_secs(30)));
+
+        // Automatic activity refresh also works normally once cooldown + buffer elapse.
+        let t1 = t0 + Duration::from_secs(40);
+        assert!(sched.observe_activity(at_30s + Duration::from_secs(10), Some(t1)));
+        let due_check =
+            at_30s + Duration::from_secs(ACTIVITY_COOLDOWN_MAX_SECS + ACTIVITY_BUFFER_MAX_SECS);
+        assert!(sched.is_tui_ready(due_check));
+        assert!(sched.should_trigger_activity_refresh(due_check));
+
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
