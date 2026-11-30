@@ -2,6 +2,10 @@
 
 All notable changes to CodexStatus are documented here.
 
+## [0.6.29] - 2026-11-30
+
+- Switch the flyout top-right update timestamp in both Gemini (`在线` / `离线`, `Online` / `Offline`) and Codex (`更新` / `Updated`) modes from absolute `HH:MM` to a unified relative age (`刚刚` / `{m}分钟前` / `{h}小时前` / `{d}天前` in Chinese; `just now` / `{m}m ago` / `{h}h ago` / `{d}d ago` in English) with safe clock-skew clamping, refreshed automatically every 30 seconds by `TIMER_CARD` without network requests, and slightly widened header status bounds across Direct2D and GDI to prevent clipping in compact mode.
+
 ## [0.6.28] - 2026-11-30
 
 - Fix a `<30s` fast-restart edge case where the 30-second statusLine bridge write throttle skips writing an identical initial frame (`updated_at < host_started_unix`), leaving `ActivityRefreshScheduler::initial_frame_ready` stuck at `false` and blocking subsequent manual and activity-driven `/usage` refreshes: automatically unblock TUI readiness 30 seconds after the hosted `agy` process starts while keeping the strict initial-frame gate during the first 30 seconds.
