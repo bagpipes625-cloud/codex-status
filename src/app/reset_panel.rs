@@ -228,6 +228,7 @@ impl AppState {
             attempt
         };
         self.reset_panel.busy = true;
+        self.sync_settings_window();
         self.reset_panel.success = false;
         self.reset_panel.success_notified = false;
         self.reset_panel.success_interactive = false;
@@ -260,6 +261,7 @@ impl AppState {
                 let _ = KillTimer(Some(self.hwnd), TIMER_RESET_RESULT);
             }
             self.reset_panel.busy = false;
+            self.sync_settings_window();
             if !self.reset_panel.retrying && self.store.save_reset_attempt(None).is_ok() {
                 self.reset_panel.pending = None;
             }
@@ -277,6 +279,7 @@ impl AppState {
             let _ = KillTimer(Some(self.hwnd), TIMER_RESET_RESULT);
         }
         self.reset_panel.busy = false;
+        self.sync_settings_window();
         let not_sent = result
             .as_ref()
             .is_err_and(|failure| self.reset_panel.may_clear_failed_attempt(failure.may_have_sent));

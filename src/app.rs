@@ -1559,6 +1559,7 @@ impl AppState {
             });
         if let Err(error) = spawn_result {
             self.update_checking = false;
+            self.set_settings_feedback(self.locale.text("Update check failed", "检查更新失败"));
             self.show_update_failure(&error.to_string());
         }
     }
@@ -1567,6 +1568,7 @@ impl AppState {
         self.update_checking = false;
         match outcome.result {
             Ok(Some(update)) => {
+                self.set_settings_feedback(self.locale.text("Update ready", "更新已准备好"));
                 self.show_balloon(
                     self.locale.text("Update ready", "更新已准备好"),
                     self.locale.text(
@@ -1578,18 +1580,27 @@ impl AppState {
                     Ok(()) => unsafe {
                         let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
                     },
-                    Err(error) => self.show_update_failure(&error.to_string()),
+                    Err(error) => {
+                        self.set_settings_feedback(self.locale.text("Update failed", "更新失败"));
+                        self.show_update_failure(&error.to_string());
+                    }
                 }
             }
-            Ok(None) => self.show_balloon(
-                self.locale.text("AgentStatus is up to date", "AgentStatus 已是最新版本"),
-                &format!(
-                    "{} {}",
-                    self.locale.text("Current version", "当前版本"),
-                    env!("CARGO_PKG_VERSION")
-                ),
-            ),
-            Err(error) => self.show_update_failure(&error.to_string()),
+            Ok(None) => {
+                self.set_settings_feedback(self.locale.text("Already up to date", "已是最新版本"));
+                self.show_balloon(
+                    self.locale.text("AgentStatus is up to date", "AgentStatus 已是最新版本"),
+                    &format!(
+                        "{} {}",
+                        self.locale.text("Current version", "当前版本"),
+                        env!("CARGO_PKG_VERSION")
+                    ),
+                );
+            }
+            Err(error) => {
+                self.set_settings_feedback(self.locale.text("Update check failed", "检查更新失败"));
+                self.show_update_failure(&error.to_string());
+            }
         }
     }
 
@@ -1658,8 +1669,8 @@ fn friendly_error(error: &str, locale: ui::Locale) -> String {
     if lower.contains("built-in agy host is stopped") {
         return locale
             .text(
-                "Built-in agy is stopped; start it from the tray menu",
-                "内置 agy 已停止，请在托盘菜单中启动",
+                "Built-in agy is stopped; start it from Settings…",
+                "内置 agy 已停止，请在「设置…」中启动",
             )
             .to_owned();
     }
@@ -1671,16 +1682,16 @@ fn friendly_error(error: &str, locale: ui::Locale) -> String {
     if lower.contains("statusline is unresponsive") {
         return locale
             .text(
-                "Built-in agy statusLine is unresponsive; restart it from the tray menu",
-                "内置 agy statusLine 无响应，请在托盘菜单中重启",
+                "Built-in agy statusLine is unresponsive; restart it from Settings…",
+                "内置 agy statusLine 无响应，请在「设置…」中重启",
             )
             .to_owned();
     }
     if lower.contains("built-in agy quota data is stale") {
         return locale
             .text(
-                "Built-in agy quota is stale; restart it from the tray menu",
-                "内置 agy 数据已过期，请在托盘菜单中重启",
+                "Built-in agy quota is stale; restart it from Settings…",
+                "内置 agy 数据已过期，请在「设置…」中重启",
             )
             .to_owned();
     }
@@ -1811,17 +1822,17 @@ mod tests {
         );
         assert_eq!(
             friendly_error(
-                "Built-in agy host is stopped; start it from the tray menu",
+                "Built-in agy host is stopped; start it from Settings…",
                 ui::Locale::Chinese
             ),
-            "内置 agy 已停止，请在托盘菜单中启动"
+            "内置 agy 已停止，请在「设置…」中启动"
         );
         assert_eq!(
             friendly_error(
-                "Built-in agy quota data is stale; restart built-in agy from the tray menu",
+                "Built-in agy quota data is stale; restart built-in agy from Settings…",
                 ui::Locale::Chinese
             ),
-            "内置 agy 数据已过期，请在托盘菜单中重启"
+            "内置 agy 数据已过期，请在「设置…」中重启"
         );
     }
 

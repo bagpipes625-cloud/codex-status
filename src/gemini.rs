@@ -220,7 +220,7 @@ pub fn fetch_at(
             return Err(failure("Antigravity CLI (agy) is not installed"));
         }
         GeminiHostStatus::Stopped => {
-            return Err(failure("Built-in agy host is stopped; start it from the tray menu"));
+            return Err(failure("Built-in agy host is stopped; start it from Settings…"));
         }
         GeminiHostStatus::Running => {}
     }
@@ -242,7 +242,7 @@ pub fn fetch_at(
 
     if record.updated_at > now.saturating_add(MAX_FUTURE_CLOCK_SKEW_SECS) {
         return Err(failure(
-            "Built-in agy quota data is stale; restart built-in agy from the tray menu",
+            "Built-in agy quota data is stale; restart built-in agy from Settings…",
         ));
     }
 

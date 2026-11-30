@@ -46,7 +46,7 @@ fn resolve_gemini_local_fetch_result(
             error: crate::app_server::AppServerError::Rpc {
                 method: "gemini/local",
                 message:
-                    "Built-in agy statusLine is unresponsive; restart built-in agy from the tray menu"
+                    "Built-in agy statusLine is unresponsive; restart built-in agy from Settings…"
                         .to_owned(),
             },
             account_key: None,
@@ -166,6 +166,9 @@ impl AppState {
             });
         if let Err(error) = spawn_result {
             self.gemini_host_starting = false;
+            self.set_settings_feedback(
+                self.locale.text("Built-in agy failed to start", "内置 agy 启动失败"),
+            );
             if notify_on_error {
                 self.show_balloon(
                     self.locale.text("Built-in agy failed to start", "内置 agy 启动失败"),
@@ -224,8 +227,14 @@ impl AppState {
                     );
                     self.start_gemini_fast_sync();
                 }
+                self.set_settings_feedback(
+                    self.locale.text("Built-in agy started", "内置 agy 已启动"),
+                );
             }
             Err(error) => {
+                self.set_settings_feedback(
+                    self.locale.text("Built-in agy failed to start", "内置 agy 启动失败"),
+                );
                 if outcome.notify_on_error {
                     self.show_balloon(
                         self.locale.text("Built-in agy failed to start", "内置 agy 启动失败"),
@@ -352,8 +361,8 @@ impl AppState {
         self.show_balloon(
             self.locale.text("Built-in agy statusLine unresponsive", "内置 agy statusLine 无响应"),
             self.locale.text(
-                "Built-in agy did not refresh quota after 3 attempts. Restart it from the tray menu if needed.",
-                "内置 agy 连续 3 次未更新额度，如需恢复请在托盘菜单中手动重启。",
+                "Built-in agy did not refresh quota after 3 attempts. Restart it from Settings… if needed.",
+                "内置 agy 连续 3 次未更新额度，如需恢复请在「设置…」中手动重启。",
             ),
         );
     }
@@ -485,10 +494,10 @@ mod tests {
     fn friendly_error_maps_unresponsive_statusline() {
         assert_eq!(
             friendly_error(
-                "Built-in agy statusLine is unresponsive; restart built-in agy from the tray menu",
+                "Built-in agy statusLine is unresponsive; restart built-in agy from Settings…",
                 ui::Locale::Chinese
             ),
-            "内置 agy statusLine 无响应，请在托盘菜单中重启"
+            "内置 agy statusLine 无响应，请在「设置…」中重启"
         );
     }
 
