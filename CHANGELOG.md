@@ -2,7 +2,7 @@
 
 All notable changes to CodexStatus are documented here.
 
-## [Unreleased]
+## [0.6.22] - 2026-11-30
 
 - Replace headless `agy -p /usage` polling and legacy local `language_server` discovery with a hidden Windows ConPTY host (`agy.exe --settings <temp_settings.json>`) plus an official `statusLine` command bridge (`--statusline-bridge <output_path>`), leaving global `~/.gemini/antigravity-cli/settings.json` untouched.
 - Hash `email` to `gemini:<sha256>` before atomic disk writes in `--statusline-bridge`, throttle unchanged writes to 30 seconds, attach a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` `JobObject` for clean process-tree teardown on exit, and switch `gemini::fetch` to pure local read-only file reads with 15-minute staleness detection.
