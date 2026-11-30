@@ -211,18 +211,6 @@ fn should_run_gemini_host(provider: ProviderKind, gemini_host_enabled: bool) -> 
     provider == ProviderKind::Gemini && gemini_host_enabled
 }
 
-fn has_crossed_consumed_reset_boundary(display: &DisplayState, now: i64) -> bool {
-    let Some(snapshot) = display.snapshot.as_ref() else {
-        return false;
-    };
-    let claude_5h = snapshot.account.claude_quotas.as_ref().and_then(|c| c.five_hour.as_ref());
-    let claude_wk = snapshot.account.claude_quotas.as_ref().and_then(|c| c.weekly.as_ref());
-    [snapshot.session.as_ref(), snapshot.weekly.as_ref(), claude_5h, claude_wk]
-        .into_iter()
-        .flatten()
-        .any(|window| !window.is_unused(now) && window.resets_at.is_some_and(|reset| reset <= now))
-}
-
 struct ProviderSlot {
     display: DisplayState,
     active_account_key: Option<String>,
@@ -1713,21 +1701,27 @@ impl AppState {
 
     fn refresh_time_sensitive_state(&mut self) {
         let now = Utc::now().timestamp();
-        let due_reset = {
-            let slot = self.active_slot_mut();
-            slot.reset_refresh.begin_if_due(&slot.display, now, slot.refreshing)
-        };
-        if due_reset {
-            if self.settings.provider == ProviderKind::Gemini
-                && self.gemini_host_running()
-                && has_crossed_consumed_reset_boundary(
-                    &self.slot(ProviderKind::Gemini).display,
-                    now,
-                )
-            {
-                self.gemini_scheduler.schedule_buffered_refresh(Instant::now());
+        if self.settings.provider == ProviderKind::Gemini {
+            if self.gemini_host_running() {
+                let display = &mut self.slot_mut(ProviderKind::Gemini).display;
+                if display.refresh_state == RefreshState::Live
+                    && let Some(ref mut snapshot) = display.snapshot
+                    && crate::gemini::roll_expired_windows_to_unused(snapshot, now)
+                {
+                    let _ = self.update_tray(false);
+                    unsafe {
+                        let _ = InvalidateRect(Some(self.flyout), None, false);
+                    }
+                }
             }
-            self.start_refresh(false);
+        } else {
+            let due_reset = {
+                let slot = self.active_slot_mut();
+                slot.reset_refresh.begin_if_due(&slot.display, now, slot.refreshing)
+            };
+            if due_reset {
+                self.start_refresh(false);
+            }
         }
         if self
             .history_view_cache
@@ -1755,11 +1749,8 @@ impl AppState {
         let now = Utc::now().timestamp();
         self.refresh_time_sensitive_state();
         if self.settings.provider == ProviderKind::Gemini {
-            let crossed_consumed_reset =
-                has_crossed_consumed_reset_boundary(&self.slot(ProviderKind::Gemini).display, now);
-            if self.gemini_host_running() && crossed_consumed_reset {
-                self.gemini_scheduler.schedule_buffered_refresh(Instant::now());
-            }
+            // Pure local check on wake: roll any expired windows locally and re-read
+            // `agy-quota.json` with zero network / `/usage` requests until real activity.
             self.refresh_gemini_local(false);
             return;
         }
@@ -2159,41 +2150,6 @@ mod tests {
         assert!(!should_run_gemini_host(ProviderKind::Codex, false));
         assert!(!should_run_gemini_host(ProviderKind::Gemini, false));
         assert!(should_run_gemini_host(ProviderKind::Gemini, true));
-    }
-
-    #[test]
-    fn consumed_reset_boundary_check_ignores_unused_and_future_windows() {
-        let now = 1_000;
-        let unused = DisplayState::live(QuotaSnapshot {
-            weekly: Some(QuotaWindow {
-                used_percent: 0.0,
-                remaining_percent: 100.0,
-                window_minutes: WEEK_MINUTES,
-                resets_at: Some(500),
-            }),
-            session: Some(QuotaWindow {
-                used_percent: 10.0,
-                remaining_percent: 90.0,
-                window_minutes: SESSION_MINUTES,
-                resets_at: Some(1_500),
-            }),
-            account: AccountSummary::default(),
-            fetched_at: 900,
-        });
-        assert!(!has_crossed_consumed_reset_boundary(&unused, now));
-
-        let crossed = DisplayState::live(QuotaSnapshot {
-            weekly: None,
-            session: Some(QuotaWindow {
-                used_percent: 25.0,
-                remaining_percent: 75.0,
-                window_minutes: SESSION_MINUTES,
-                resets_at: Some(1_000),
-            }),
-            account: AccountSummary::default(),
-            fetched_at: 900,
-        });
-        assert!(has_crossed_consumed_reset_boundary(&crossed, now));
     }
 
     #[test]

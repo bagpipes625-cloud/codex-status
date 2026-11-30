@@ -153,8 +153,8 @@ impl ActivityRefreshScheduler {
     }
 
     /// Schedules a pending refresh after a random `15..=45s` buffer (respecting any active
-    /// cooldown). Used for both conversation activity and wake-from-sleep reset crossings.
-    pub fn schedule_buffered_refresh(&mut self, now: Instant) {
+    /// cooldown) in response to observed conversation activity.
+    fn schedule_buffered_refresh(&mut self, now: Instant) {
         let buffer = self.next_range_secs(ACTIVITY_BUFFER_MIN_SECS, ACTIVITY_BUFFER_MAX_SECS);
         let earliest = self.cooldown_until.map_or(now, |c| c.max(now));
         let candidate = earliest + buffer;
@@ -448,11 +448,12 @@ pub fn fetch_at(
         ));
     }
 
-    let quota = quota_snapshot_from_file(&record).map_err(|error| AppServerFailure {
+    let mut quota = quota_snapshot_from_file(&record).map_err(|error| AppServerFailure {
         error,
         account_key: record.account_key.clone(),
         token_usage: None,
     })?;
+    roll_expired_windows_to_unused(&mut quota, now);
 
     Ok(AppServerSnapshot {
         quota,
@@ -490,6 +491,43 @@ fn bucket_to_window(bucket: &StatusLineBucket, window_minutes: u64) -> Option<Qu
     let used_percent = (100.0 - remaining_percent).clamp(0.0, 100.0);
     let resets_at = parse_reset_time_str(bucket.reset_time.as_deref());
     Some(QuotaWindow { used_percent, remaining_percent, window_minutes, resets_at })
+}
+
+fn roll_window_to_unused_if_expired(window: &mut QuotaWindow, now: i64) -> bool {
+    if window.resets_at.is_some_and(|reset| reset <= now) {
+        let already_clean = window.used_percent <= 0.0
+            && window.remaining_percent >= 100.0
+            && window.resets_at.is_none();
+        if !already_clean {
+            window.used_percent = 0.0;
+            window.remaining_percent = 100.0;
+            window.resets_at = None;
+            return true;
+        }
+    }
+    false
+}
+
+/// Locally rolls any expired (`resets_at <= now`) Gemini or Claude quota window back to
+/// `100% / unused` (`resets_at = None`) without issuing any network or `/usage` request.
+/// Active windows whose `resets_at` is still in the future are left untouched.
+pub fn roll_expired_windows_to_unused(snapshot: &mut QuotaSnapshot, now: i64) -> bool {
+    let mut changed = false;
+    if let Some(ref mut session) = snapshot.session {
+        changed |= roll_window_to_unused_if_expired(session, now);
+    }
+    if let Some(ref mut weekly) = snapshot.weekly {
+        changed |= roll_window_to_unused_if_expired(weekly, now);
+    }
+    if let Some(ref mut claude) = snapshot.account.claude_quotas {
+        if let Some(ref mut five_hour) = claude.five_hour {
+            changed |= roll_window_to_unused_if_expired(five_hour, now);
+        }
+        if let Some(ref mut weekly) = claude.weekly {
+            changed |= roll_window_to_unused_if_expired(weekly, now);
+        }
+    }
+    changed
 }
 
 pub(crate) fn quota_snapshot_from_file(
@@ -709,10 +747,98 @@ mod tests {
         assert!(ok.account_key.as_deref().unwrap().starts_with("gemini:"));
 
         // Long idle (e.g. 6 hours without new activity) must remain valid while host is alive.
+        // At now + 6h, gemini-5h (reset ~1h after now) has expired and rolls locally to 100%/unused,
+        // while gemini-weekly (reset days later) stays at 93%.
         let idle_ok = fetch_at(&path, running, now + 6 * 3600).unwrap();
-        assert_eq!(idle_ok.quota.session.as_ref().unwrap().display_percent(), 97);
+        let rolled_5h = idle_ok.quota.session.as_ref().unwrap();
+        assert_eq!(rolled_5h.display_percent(), 100);
+        assert_eq!(rolled_5h.resets_at, None);
+        assert!(rolled_5h.is_unused(now + 6 * 3600));
+        assert_eq!(idle_ok.quota.weekly.as_ref().unwrap().display_percent(), 93);
 
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn roll_expired_windows_locally_resets_only_crossed_5h_or_weekly_windows() {
+        use crate::model::{DisplayState, QuotaKind};
+
+        let base_now = 1_796_000_000;
+        let reset_5h = base_now + 3_600;
+        let reset_wk = base_now + 86_400;
+        let make_window = |used: f64, mins: u64, reset: Option<i64>| QuotaWindow {
+            used_percent: used,
+            remaining_percent: 100.0 - used,
+            window_minutes: mins,
+            resets_at: reset,
+        };
+
+        // Case 1: 5H expires while weekly is still active -> only 5H rolls to 100% / unused.
+        let mut snap = QuotaSnapshot {
+            session: Some(make_window(40.0, SESSION_MINUTES, Some(reset_5h))),
+            weekly: Some(make_window(20.0, WEEK_MINUTES, Some(reset_wk))),
+            account: AccountSummary {
+                plan_type: Some("Google AI Ultra".to_owned()),
+                claude_quotas: Some(SecondaryQuotas {
+                    five_hour: Some(make_window(35.0, SESSION_MINUTES, Some(reset_5h))),
+                    weekly: Some(make_window(15.0, WEEK_MINUTES, Some(reset_wk))),
+                }),
+                ..AccountSummary::default()
+            },
+            fetched_at: base_now,
+        };
+
+        assert!(!roll_expired_windows_to_unused(&mut snap, reset_5h - 1));
+        assert!(roll_expired_windows_to_unused(&mut snap, reset_5h));
+        // Second call at same timestamp is idempotent.
+        assert!(!roll_expired_windows_to_unused(&mut snap, reset_5h));
+
+        let g5 = snap.session.as_ref().unwrap();
+        assert_eq!(g5.display_percent(), 100);
+        assert_eq!(g5.used_percent, 0.0);
+        assert_eq!(g5.resets_at, None);
+        assert!(g5.is_unused(reset_5h));
+
+        let gwk = snap.weekly.as_ref().unwrap();
+        assert_eq!(gwk.display_percent(), 80);
+        assert_eq!(gwk.resets_at, Some(reset_wk));
+
+        let claude = snap.account.claude_quotas.as_ref().unwrap();
+        let c5 = claude.five_hour.as_ref().unwrap();
+        assert_eq!(c5.display_percent(), 100);
+        assert_eq!(c5.resets_at, None);
+        assert!(c5.is_unused(reset_5h));
+        let cwk = claude.weekly.as_ref().unwrap();
+        assert_eq!(cwk.display_percent(), 85);
+        assert_eq!(cwk.resets_at, Some(reset_wk));
+
+        // Live DisplayState exposes the rolled 5H window as 100% (never `--`).
+        let live = DisplayState::live(snap.clone());
+        assert_eq!(live.quota_percent(QuotaKind::FiveHour), Some(100));
+        assert_eq!(live.quota_percent(QuotaKind::Weekly), Some(80));
+
+        // Case 2: Weekly expires while 5H is active -> only weekly rolls to 100% / unused.
+        let mut snap_wk_only = QuotaSnapshot {
+            session: Some(make_window(25.0, SESSION_MINUTES, Some(reset_wk + 7_200))),
+            weekly: Some(make_window(50.0, WEEK_MINUTES, Some(reset_wk))),
+            account: AccountSummary {
+                claude_quotas: Some(SecondaryQuotas {
+                    five_hour: Some(make_window(10.0, SESSION_MINUTES, Some(reset_wk + 7_200))),
+                    weekly: Some(make_window(60.0, WEEK_MINUTES, Some(reset_wk))),
+                }),
+                ..AccountSummary::default()
+            },
+            fetched_at: base_now,
+        };
+        assert!(roll_expired_windows_to_unused(&mut snap_wk_only, reset_wk));
+        assert_eq!(snap_wk_only.session.as_ref().unwrap().display_percent(), 75);
+        assert_eq!(snap_wk_only.session.as_ref().unwrap().resets_at, Some(reset_wk + 7_200));
+        assert_eq!(snap_wk_only.weekly.as_ref().unwrap().display_percent(), 100);
+        assert_eq!(snap_wk_only.weekly.as_ref().unwrap().resets_at, None);
+        let c = snap_wk_only.account.claude_quotas.as_ref().unwrap();
+        assert_eq!(c.five_hour.as_ref().unwrap().display_percent(), 90);
+        assert_eq!(c.weekly.as_ref().unwrap().display_percent(), 100);
+        assert_eq!(c.weekly.as_ref().unwrap().resets_at, None);
     }
 
     #[test]
