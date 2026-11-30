@@ -2,6 +2,11 @@
 
 All notable changes to CodexStatus are documented here.
 
+## [0.6.24] - 2026-11-30
+
+- Fix a brief black console window flash when launching the hidden ConPTY `agy.exe` host by setting `STARTF_USESHOWWINDOW` with `wShowWindow = SW_HIDE` alongside `STARTF_USESTDHANDLES` in `STARTUPINFOEXW` (without `CREATE_NO_WINDOW`).
+- Eliminate the temporary `bridge.cmd` wrapper file by injecting `CODEX_STATUS_BRIDGE_EXE`, `CODEX_STATUS_QUOTA_PATH`, and the quoted `CODEX_STATUS_BRIDGE_CMD` through the UTF-16 child environment block and invoking `%CODEX_STATUS_BRIDGE_CMD%` directly from `statusLine.command` (avoiding `cmd /C` quote escaping and outer-quote stripping issues while supporting Unicode/space paths), and clean up any legacy `bridge.cmd` left over in existing workspaces.
+
 ## [0.6.23] - 2026-11-30
 
 - Drive zero-network `statusLine` refreshes in the hidden ConPTY `agy` host via single alternating `ResizePseudoConsole` nudges (`120 <-> 121` cols) on a 120-second `TIMER_CARD` fallback, manual refresh, flyout open (>30s stale), and wake-from-sleep, with 3-strike unresponsive detection (no auto-restart storm) and separate `content_changed_at` vs `updated_at` timestamps in `agy-quota.json`.
