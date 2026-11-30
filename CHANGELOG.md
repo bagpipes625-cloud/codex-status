@@ -2,6 +2,16 @@
 
 All notable changes to CodexStatus are documented here.
 
+## [0.6.31] - 2026-11-30
+
+- Filter out empty and relative `PATH` segments (`is_absolute()`) in Codex executable discovery (`src/app_server.rs`) so `codex.exe` / `codex.cmd` / `node.exe` are never resolved from the current working directory, matching `resolve_agy_binary`.
+- Sync `ActivityRefreshScheduler`'s activity baseline when the Gemini fast-sync window ends (`poll_gemini_fast_sync`) to absorb any self-generated activity produced during `/usage`.
+- Enforce last-attempt backoff and unresponsive suppression on automatic and expand-panel refreshes: record `ProviderSlot::last_refresh_attempt` on every refresh attempt so `Refresh on Open` respects the configured interval even after failed attempts without a snapshot, and suppress both automatic activity refreshes and expand-panel refreshes while the built-in `agy` host is flagged unresponsive (3 consecutive misses; explicit manual refresh and host restart remain available).
+- Back up unparseable `settings.json` files to `settings.corrupt-<unix_ts>.json` (best-effort) before falling back to `Settings::default()`.
+- Update `installer/CodexStatus.iss` to make `Start with Windows` an optional `[Tasks]` entry skipped on upgrades (`Check: not IsUpgrade`) while retaining `uninsdeletevalue` cleanup, preventing over-installs from re-enabling startup after users disable it from the tray menu.
+- Polish UI details and documentation: disable (`MF_GRAYED`) the `1` / `5` / `10` / `15` min interval items when `Refresh on Open` is off (preserving the checked selection), unify remaining user-facing update/startup error dialogs to `AgentStatus`, document backward system-clock behavior on monotonic activity baselines, and clarify that disabling Gemini auto-refresh stops periodic directory polling (host startup still captures an initial baseline once).
+- Add regression test coverage for `PATH` absolute filtering, corrupt settings backup, exact camelCase serialization keys for refresh switches, `toggle_gemini_auto_refresh` / unresponsive suppression, and a full-branch decision matrix for `Refresh on Open` across both Codex and Gemini.
+
 ## [0.6.30] - 2026-11-30
 
 - Eliminate Gemini activity-refresh self-triggering by switching `detect_agy_activity_mtime()` from top-level summary files (`conversation_summaries.db*`, `jetbox_summaries_proto.pb`) to per-session signals under `%USERPROFILE%\.gemini\antigravity-cli\`: non-empty `conversations/*.db-wal` files (`is_file() && len() > 0`) and `brain/<id>/.system_generated/logs/transcript.jsonl` probed across the deduplicated union of active WAL sessions and the Top-16 most recently modified `conversations/<id>.db` prefilter candidates (using path-based `std::fs::metadata` to avoid stale Windows NTFS `DirEntry` timestamps, clamping future clock skew, and explicitly excluding `history.jsonl`, `*.db`, `*.db-shm`, `transcript_full.jsonl`, and `chunks/`).
