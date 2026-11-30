@@ -64,7 +64,6 @@ pub(super) fn get(endpoint: Endpoint, auth: &Credentials) -> Result<Value, Error
         body: None,
         allow_redirects: false,
         disable_cookies: true,
-        allow_loopback_self_signed: false,
         max_response_bytes: 512 * 1024,
         deadline: Instant::now() + Duration::from_secs(20),
     })?;

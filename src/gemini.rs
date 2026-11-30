@@ -23,6 +23,7 @@ const MAX_BRIDGE_STDIN_BYTES: usize = 256 * 1024;
 const MAX_QUOTA_FILE_BYTES: u64 = 256 * 1024;
 const BRIDGE_WRITE_THROTTLE_SECS: i64 = 30;
 pub const QUOTA_STALE_SECS: i64 = 15 * 60;
+pub const MAX_FUTURE_CLOCK_SKEW_SECS: i64 = 300;
 
 const BUCKET_GEMINI_5H: &str = "gemini-5h";
 const BUCKET_GEMINI_WEEKLY: &str = "gemini-weekly";
@@ -44,6 +45,8 @@ pub struct StatusLineQuotaFile {
     pub plan_tier: Option<String>,
     pub quota: BTreeMap<String, StatusLineBucket>,
     pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_changed_at: Option<i64>,
 }
 
 impl StatusLineQuotaFile {
@@ -52,6 +55,38 @@ impl StatusLineQuotaFile {
             && self.plan_tier == other.plan_tier
             && self.quota == other.quota
     }
+}
+
+enum BoundedReadError {
+    NotFound,
+    TooLarge,
+    Io,
+}
+
+fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, BoundedReadError> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Err(BoundedReadError::NotFound);
+        }
+        Err(_) => return Err(BoundedReadError::Io),
+    };
+    let mut bytes = Vec::new();
+    let limit = max_bytes.saturating_add(1);
+    if file.take(limit).read_to_end(&mut bytes).is_err() {
+        return Err(BoundedReadError::Io);
+    }
+    if bytes.len() as u64 > max_bytes {
+        return Err(BoundedReadError::TooLarge);
+    }
+    Ok(bytes)
+}
+
+/// Reads the `updated_at` timestamp from a local `agy-quota.json` file if valid.
+pub fn read_quota_updated_at(quota_path: &Path) -> Option<i64> {
+    let bytes = read_bounded_file(quota_path, MAX_QUOTA_FILE_BYTES).ok()?;
+    let record: StatusLineQuotaFile = serde_json::from_slice(&bytes).ok()?;
+    Some(record.updated_at)
 }
 
 /// Entrypoint for `codex-status.exe --statusline-bridge <output_path>`.
@@ -89,13 +124,18 @@ pub fn parse_statusline_payload(raw: &[u8], now: i64) -> Option<StatusLineQuotaF
     let mut quota = BTreeMap::new();
     for key in [BUCKET_GEMINI_5H, BUCKET_GEMINI_WEEKLY, BUCKET_CLAUDE_5H, BUCKET_CLAUDE_WEEKLY] {
         let Some(bucket_val) = quota_obj.get(key) else { continue };
-        let remaining_fraction = bucket_val
+        // proto3 JSON omits zero-valued numeric fields, so an absent remaining_fraction means 0.0.
+        // If the field is present but non-numeric (e.g. null or string), skip only this bucket.
+        let remaining_fraction = match bucket_val
             .get("remaining_fraction")
             .or_else(|| bucket_val.get("remainingFraction"))
-            .map_or(Some(0.0), Value::as_f64)?;
-        if !remaining_fraction.is_finite() {
-            continue;
-        }
+        {
+            None => 0.0,
+            Some(v) => match v.as_f64() {
+                Some(f) if f.is_finite() => f,
+                _ => continue,
+            },
+        };
         let reset_time = bucket_val
             .get("reset_time")
             .or_else(|| bucket_val.get("resetTime"))
@@ -128,7 +168,13 @@ pub fn parse_statusline_payload(raw: &[u8], now: i64) -> Option<StatusLineQuotaF
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
-    Some(StatusLineQuotaFile { account_key, plan_tier, quota, updated_at: now })
+    Some(StatusLineQuotaFile {
+        account_key,
+        plan_tier,
+        quota,
+        updated_at: now,
+        content_changed_at: Some(now),
+    })
 }
 
 pub fn write_statusline_quota_throttled(
@@ -136,16 +182,22 @@ pub fn write_statusline_quota_throttled(
     record: &StatusLineQuotaFile,
     now: i64,
 ) -> io::Result<bool> {
-    if let Ok(meta) = fs::metadata(output_path)
-        && meta.len() <= MAX_QUOTA_FILE_BYTES
-        && let Ok(bytes) = fs::read(output_path)
+    let mut to_write = record.clone();
+    to_write.updated_at = now;
+    if let Ok(bytes) = read_bounded_file(output_path, MAX_QUOTA_FILE_BYTES)
         && let Ok(existing) = serde_json::from_slice::<StatusLineQuotaFile>(&bytes)
-        && existing.has_same_content(record)
-        && now.saturating_sub(existing.updated_at) < BRIDGE_WRITE_THROTTLE_SECS
+        && existing.has_same_content(&to_write)
     {
-        return Ok(false);
+        let within_throttle = existing.updated_at <= now.saturating_add(MAX_FUTURE_CLOCK_SKEW_SECS)
+            && now.saturating_sub(existing.updated_at) < BRIDGE_WRITE_THROTTLE_SECS;
+        if within_throttle {
+            return Ok(false);
+        }
+        to_write.content_changed_at = existing.content_changed_at.or(Some(existing.updated_at));
+    } else {
+        to_write.content_changed_at = Some(now);
     }
-    write_json_atomic(output_path, record)?;
+    write_json_atomic(output_path, &to_write)?;
     Ok(true)
 }
 
@@ -172,23 +224,24 @@ pub fn fetch_at(
         GeminiHostStatus::Running { .. } => {}
     }
 
-    let metadata = match fs::metadata(quota_path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+    let bytes = match read_bounded_file(quota_path, MAX_QUOTA_FILE_BYTES) {
+        Ok(bytes) => bytes,
+        Err(BoundedReadError::NotFound) => {
             return Err(failure("Waiting for built-in agy initial sync"));
         }
-        Err(_) => return Err(failure("Could not read local Antigravity quota file")),
+        Err(BoundedReadError::TooLarge) => {
+            return Err(failure("Local Antigravity quota file exceeded size limit"));
+        }
+        Err(BoundedReadError::Io) => {
+            return Err(failure("Could not read local Antigravity quota file"));
+        }
     };
-    if metadata.len() > MAX_QUOTA_FILE_BYTES {
-        return Err(failure("Local Antigravity quota file exceeded size limit"));
-    }
-
-    let bytes =
-        fs::read(quota_path).map_err(|_| failure("Could not read local Antigravity quota file"))?;
     let record: StatusLineQuotaFile = serde_json::from_slice(&bytes)
         .map_err(|_| failure("Invalid local Antigravity quota file"))?;
 
-    if now.saturating_sub(record.updated_at) > QUOTA_STALE_SECS {
+    if record.updated_at > now.saturating_add(MAX_FUTURE_CLOCK_SKEW_SECS)
+        || now.saturating_sub(record.updated_at) > QUOTA_STALE_SECS
+    {
         return Err(failure(
             "Built-in agy quota data is stale; restart built-in agy from the tray menu",
         ));
@@ -349,15 +402,83 @@ mod tests {
         let second = parse_statusline_payload(&sample_statusline_json(), base_now + 10).unwrap();
         assert!(!write_statusline_quota_throttled(&path, &second, base_now + 10).unwrap());
 
-        // Same content 30s later -> written as heartbeat refresh.
+        // Same content 30s later -> written as heartbeat refresh, preserving content_changed_at.
         let third = parse_statusline_payload(&sample_statusline_json(), base_now + 30).unwrap();
         assert!(write_statusline_quota_throttled(&path, &third, base_now + 30).unwrap());
+        let saved_third: StatusLineQuotaFile =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved_third.updated_at, base_now + 30);
+        assert_eq!(saved_third.content_changed_at, Some(base_now));
 
-        // Changed content 5s later -> written immediately.
+        // Changed content 5s later -> written immediately and advances content_changed_at.
         let mut changed = third.clone();
         changed.updated_at = base_now + 35;
         changed.quota.get_mut(BUCKET_GEMINI_5H).unwrap().remaining_fraction = 0.5;
         assert!(write_statusline_quota_throttled(&path, &changed, base_now + 35).unwrap());
+        let saved_changed: StatusLineQuotaFile =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved_changed.updated_at, base_now + 35);
+        assert_eq!(saved_changed.content_changed_at, Some(base_now + 35));
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn skips_non_numeric_bucket_without_dropping_valid_buckets() {
+        let raw = serde_json::to_vec(&json!({
+            "quota": {
+                "3p-5h": {"remaining_fraction": "invalid"},
+                "3p-weekly": {"remaining_fraction": null},
+                "gemini-5h": {"remaining_fraction": 0.75},
+                "gemini-weekly": {}
+            },
+            "email": "user@example.com"
+        }))
+        .unwrap();
+        let record = parse_statusline_payload(&raw, 1_796_000_000).unwrap();
+        assert!(record.quota.contains_key(BUCKET_GEMINI_5H));
+        assert_eq!(record.quota[BUCKET_GEMINI_WEEKLY].remaining_fraction, 0.0);
+        assert!(!record.quota.contains_key(BUCKET_CLAUDE_5H));
+        assert!(!record.quota.contains_key(BUCKET_CLAUDE_WEEKLY));
+    }
+
+    #[test]
+    fn rejects_future_clock_skew_and_oversized_quota_files_and_accepts_legacy_format() {
+        let suffix = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("codex-status-gemini-p28-{suffix}"));
+        let path = dir.join("agy-quota.json");
+        let now = 1_796_000_000;
+        let running = GeminiHostStatus::Running { started_at: Instant::now() };
+
+        // Legacy file without `content_changed_at` remains readable.
+        fs::create_dir_all(&dir).unwrap();
+        let legacy = json!({
+            "account_key": "gemini:abc",
+            "plan_tier": "Google AI Pro",
+            "quota": {
+                "gemini-5h": {"remaining_fraction": 0.8}
+            },
+            "updated_at": now
+        });
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert!(fetch_at(&path, running, now + 10).is_ok());
+
+        // Timestamp far in the future (> 300s) is rejected as stale.
+        let future = json!({
+            "account_key": "gemini:abc",
+            "quota": {
+                "gemini-5h": {"remaining_fraction": 0.8}
+            },
+            "updated_at": now + MAX_FUTURE_CLOCK_SKEW_SECS + 1
+        });
+        fs::write(&path, serde_json::to_vec(&future).unwrap()).unwrap();
+        let err = fetch_at(&path, running, now).unwrap_err();
+        assert!(err.error.to_string().to_ascii_lowercase().contains("stale"));
+
+        // Oversized file is rejected by bounded read.
+        fs::write(&path, vec![b' '; (MAX_QUOTA_FILE_BYTES + 16) as usize]).unwrap();
+        let err = fetch_at(&path, running, now).unwrap_err();
+        assert!(err.error.to_string().to_ascii_lowercase().contains("size limit"));
 
         fs::remove_dir_all(dir).unwrap();
     }
@@ -480,5 +601,95 @@ mod tests {
             snap.account_key.as_deref().is_some_and(|k| k.starts_with("gemini:")),
             "missing hashed account_key"
         );
+    }
+
+    #[test]
+    #[ignore = "explicit opt-in only: verifies ResizePseudoConsole nudge refreshes agy-quota.json with zero network requests"]
+    fn live_conpty_nudge_statusline_refreshes_without_network() {
+        assert_eq!(std::env::var("CODEX_STATUS_CONPTY_NUDGE_TEST").as_deref(), Ok("1"));
+        let bridge_exe = std::env::var("CODEX_STATUS_BRIDGE_EXE")
+            .map(std::path::PathBuf::from)
+            .expect("CODEX_STATUS_BRIDGE_EXE must point to built codex-status.exe");
+        assert!(bridge_exe.is_file(), "bridge exe missing: {}", bridge_exe.display());
+
+        let suffix = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("codex-status-conpty-nudge-{suffix}"));
+        let config = AgyHostConfig {
+            workspace_dir: dir.join("agy-workspace"),
+            settings_path: dir.join("agy-statusline-settings.json"),
+            quota_path: dir.join("agy-quota.json"),
+            bridge_exe,
+        };
+
+        let mut host = GeminiHost::new(config.clone());
+        host.start().expect("start ConPTY agy host");
+        let pid = host.pid().expect("hosted agy pid");
+        println!("CONPTY_NUDGE_PID={pid}");
+
+        // 1. Wait for initial statusLine frame (t1).
+        let init_deadline = Instant::now() + std::time::Duration::from_secs(30);
+        let mut t1 = None;
+        while Instant::now() < init_deadline {
+            if let Some(ts) = read_quota_updated_at(&config.quota_path) {
+                t1 = Some(ts);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        let Some(t1) = t1 else {
+            host.stop();
+            let _ = fs::remove_dir_all(&dir);
+            panic!("initial agy-quota.json was not written within 30s");
+        };
+        println!("CONPTY_NUDGE_T1={t1}");
+
+        // 2. Sleep 35s so any post-init burst settles and we are past the 30s bridge write throttle.
+        std::thread::sleep(std::time::Duration::from_secs(35));
+        let t_before_nudge = read_quota_updated_at(&config.quota_path)
+            .expect("agy-quota.json should still exist before nudge");
+        let now_before_nudge = Utc::now().timestamp();
+        // Ensure we are strictly past the 30s throttle from the latest pre-nudge write.
+        if now_before_nudge - t_before_nudge < BRIDGE_WRITE_THROTTLE_SECS + 2 {
+            let extra =
+                (BRIDGE_WRITE_THROTTLE_SECS + 2 - (now_before_nudge - t_before_nudge)) as u64;
+            std::thread::sleep(std::time::Duration::from_secs(extra));
+        }
+        let t_before_nudge = read_quota_updated_at(&config.quota_path)
+            .expect("agy-quota.json should exist right before nudge");
+        let nudge_ts = Utc::now().timestamp();
+        let before_nudge_utc = Utc::now().to_rfc3339();
+        println!("CONPTY_NUDGE_T1_SETTLED={t_before_nudge}");
+        println!("CONPTY_NUDGE_TRIGGER_TS={nudge_ts}");
+        println!("CONPTY_NUDGE_TRIGGER_UTC={before_nudge_utc}");
+
+        // 3. Single alternating ResizePseudoConsole nudge (120 -> 121 cols).
+        host.nudge_statusline().expect("nudge_statusline should succeed");
+
+        // 4. Verify updated_at strictly advances to >= nudge_ts within 10s.
+        let nudge_deadline = Instant::now() + std::time::Duration::from_secs(10);
+        let mut t2 = None;
+        while Instant::now() < nudge_deadline {
+            if let Some(ts) = read_quota_updated_at(&config.quota_path)
+                && ts > t_before_nudge
+                && ts >= nudge_ts
+            {
+                t2 = Some(ts);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        let raw_after = fs::read_to_string(&config.quota_path).ok();
+        host.stop();
+        assert!(!host.is_running(), "hosted agy (pid {pid}) should stop cleanly");
+        let _ = fs::remove_dir_all(&dir);
+
+        let t2 = t2.unwrap_or_else(|| {
+            panic!("nudge_statusline did not advance updated_at beyond t1={t_before_nudge} (nudge_ts={nudge_ts}); raw={raw_after:?}")
+        });
+        println!("CONPTY_NUDGE_T2={t2}");
+        println!("CONPTY_NUDGE_DELTA_SECS={}", t2 - t_before_nudge);
+        println!("CONPTY_NUDGE_QUOTA_JSON={}", raw_after.unwrap_or_default());
+        assert!(t2 > t_before_nudge);
+        assert!(t2 >= nudge_ts);
     }
 }

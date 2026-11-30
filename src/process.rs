@@ -8,22 +8,13 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
 use windows::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JobObjectExtendedLimitInformation, SetInformationJobObject,
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+    SetInformationJobObject,
 };
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
 };
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct IsolationPolicy {
-    pub active_process_limit: Option<u32>,
-}
-
-impl IsolationPolicy {
-    pub const PROCESS_TREE: Self = Self { active_process_limit: None };
-}
 
 #[derive(Debug)]
 pub enum ProcessError {
@@ -37,9 +28,9 @@ pub struct IsolatedChild {
 }
 
 impl IsolatedChild {
-    /// Spawns `cmd` suspended with `CREATE_NO_WINDOW`, assigns it to a kill-on-close JobObject
-    /// according to `policy`, and then resumes the primary thread.
-    pub fn spawn(cmd: &mut Command, policy: IsolationPolicy) -> Result<Self, ProcessError> {
+    /// Spawns `cmd` suspended with `CREATE_NO_WINDOW`, assigns it to a kill-on-close JobObject,
+    /// and then resumes the primary thread.
+    pub fn spawn(cmd: &mut Command) -> Result<Self, ProcessError> {
         cmd.creation_flags(CREATE_NO_WINDOW.0 | CREATE_SUSPENDED.0);
         let mut child = cmd.spawn().map_err(ProcessError::Spawn)?;
         let suspended_thread = match SuspendedThread::find(child.id()) {
@@ -49,7 +40,7 @@ impl IsolatedChild {
                 return Err(ProcessError::Isolation(error.to_string()));
             }
         };
-        let job = match JobGuard::assign(&child, policy) {
+        let job = match JobGuard::assign(&child) {
             Ok(job) => job,
             Err(error) => {
                 terminate_child(&mut child);
@@ -130,15 +121,11 @@ impl Drop for SuspendedThread {
 struct JobGuard(HANDLE);
 
 impl JobGuard {
-    fn assign(child: &Child, policy: IsolationPolicy) -> windows::core::Result<Self> {
+    fn assign(child: &Child) -> windows::core::Result<Self> {
         unsafe {
             let job = CreateJobObjectW(None, None)?;
             let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
             limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            if let Some(limit) = policy.active_process_limit {
-                limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
-                limits.BasicLimitInformation.ActiveProcessLimit = limit;
-            }
             if let Err(error) = SetInformationJobObject(
                 job,
                 JobObjectExtendedLimitInformation,
@@ -176,7 +163,7 @@ mod tests {
     fn isolated_child_runs_command_and_terminates_cleanly() {
         let mut cmd = Command::new("cmd.exe");
         cmd.args(["/D", "/C", "echo 0123456789"]).stdin(Stdio::null()).stdout(Stdio::piped());
-        let mut isolated = IsolatedChild::spawn(&mut cmd, IsolationPolicy::PROCESS_TREE).unwrap();
+        let mut isolated = IsolatedChild::spawn(&mut cmd).unwrap();
         let mut stdout = String::new();
         isolated.child.stdout.take().unwrap().read_to_string(&mut stdout).unwrap();
         let status = isolated.child.wait().unwrap();

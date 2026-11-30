@@ -7,7 +7,9 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use windows::Win32::Foundation::ERROR_SHARING_VIOLATION;
+use windows::Win32::Foundation::{
+    ERROR_SHARING_VIOLATION, ERROR_UNABLE_TO_MOVE_REPLACEMENT, ERROR_UNABLE_TO_REMOVE_REPLACED,
+};
 use windows::Win32::Storage::FileSystem::{
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, REPLACEFILE_WRITE_THROUGH,
     ReplaceFileW,
@@ -248,24 +250,36 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &Path, limit: u64) -> Option<T>
 }
 
 pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+    let bytes = serde_json::to_vec(value).map_err(io::Error::other)?;
+    write_bytes_atomic(path, &bytes)
+}
+
+pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let sequence = TEMPORARY_FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
     let temporary = path.with_extension(format!("tmp-{}-{nonce}-{sequence}", std::process::id()));
-    let bytes = serde_json::to_vec(value).map_err(io::Error::other)?;
-    let result = (|| {
+    let write_result = (|| {
         let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
-        file.write_all(&bytes)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
-        drop(file);
-        replace_file(&temporary, path)
+        Ok::<(), io::Error>(())
     })();
-    if result.is_err() {
+    if let Err(error) = write_result {
         let _ = fs::remove_file(&temporary);
+        return Err(error);
     }
-    result
+    match replace_file(&temporary, path) {
+        Ok(()) => Ok(()),
+        Err(ReplaceError { error, preserve_temporary }) => {
+            if !preserve_temporary {
+                let _ = fs::remove_file(&temporary);
+            }
+            Err(error)
+        }
+    }
 }
 
 fn channel_directory(base: &Path, channel: &str) -> PathBuf {
@@ -273,29 +287,64 @@ fn channel_directory(base: &Path, channel: &str) -> PathBuf {
     if channel == "stable" { root } else { root.join("channels").join(channel) }
 }
 
-fn replace_file(temporary: &Path, destination: &Path) -> io::Result<()> {
+struct ReplaceError {
+    error: io::Error,
+    preserve_temporary: bool,
+}
+
+fn is_replace_fallback_error(error: &windows::core::Error) -> bool {
+    let code = error.code();
+    code == HRESULT::from_win32(ERROR_UNABLE_TO_MOVE_REPLACEMENT.0)
+        || code == HRESULT::from_win32(ERROR_UNABLE_TO_REMOVE_REPLACED.0)
+}
+
+fn windows_error_to_io(error: windows::core::Error) -> io::Error {
+    io::Error::from_raw_os_error(error.code().0)
+}
+
+fn replace_file(temporary: &Path, destination: &Path) -> Result<(), ReplaceError> {
     let destination_exists = destination.exists();
     let temporary = wide0(temporary);
     let destination = wide0(destination);
-    retry_sharing_violation(REPLACE_RETRY_BUDGET, || unsafe {
-        if destination_exists {
-            ReplaceFileW(
-                PCWSTR(destination.as_ptr()),
-                PCWSTR(temporary.as_ptr()),
-                PCWSTR::null(),
-                REPLACEFILE_WRITE_THROUGH,
-                None,
-                None,
-            )
-        } else {
+    let move_fallback = || {
+        retry_sharing_violation(REPLACE_RETRY_BUDGET, || unsafe {
             MoveFileExW(
                 PCWSTR(temporary.as_ptr()),
                 PCWSTR(destination.as_ptr()),
                 MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
             )
+        })
+    };
+    if !destination_exists {
+        return move_fallback().map_err(|error| ReplaceError {
+            error: windows_error_to_io(error),
+            preserve_temporary: false,
+        });
+    }
+    match retry_sharing_violation(REPLACE_RETRY_BUDGET, || unsafe {
+        ReplaceFileW(
+            PCWSTR(destination.as_ptr()),
+            PCWSTR(temporary.as_ptr()),
+            PCWSTR::null(),
+            REPLACEFILE_WRITE_THROUGH,
+            None,
+            None,
+        )
+    }) {
+        Ok(()) => Ok(()),
+        Err(error) if is_replace_fallback_error(&error) => {
+            // ReplaceFileW 1176/1177 may have already removed the destination while
+            // leaving the temporary file intact. Fall back to MoveFileExW and preserve
+            // the temporary file if fallback also fails so neither copy is lost.
+            move_fallback().map_err(|fallback_error| ReplaceError {
+                error: windows_error_to_io(fallback_error),
+                preserve_temporary: true,
+            })
         }
-    })
-    .map_err(|_| io::Error::last_os_error())
+        Err(error) => {
+            Err(ReplaceError { error: windows_error_to_io(error), preserve_temporary: false })
+        }
+    }
 }
 
 fn retry_sharing_violation(
@@ -501,5 +550,20 @@ mod tests {
         });
         assert!(permanent.is_err());
         assert_eq!(permanent_attempts, 1);
+    }
+
+    #[test]
+    fn replace_fallback_classifier_matches_1176_and_1177_only() {
+        let e1176 = windows::core::Error::from_hresult(HRESULT::from_win32(
+            ERROR_UNABLE_TO_MOVE_REPLACEMENT.0,
+        ));
+        let e1177 = windows::core::Error::from_hresult(HRESULT::from_win32(
+            ERROR_UNABLE_TO_REMOVE_REPLACED.0,
+        ));
+        let sharing =
+            windows::core::Error::from_hresult(HRESULT::from_win32(ERROR_SHARING_VIOLATION.0));
+        assert!(is_replace_fallback_error(&e1176));
+        assert!(is_replace_fallback_error(&e1177));
+        assert!(!is_replace_fallback_error(&sharing));
     }
 }

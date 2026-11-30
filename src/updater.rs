@@ -117,7 +117,6 @@ impl HttpClient {
                 body: None,
                 allow_redirects: true,
                 disable_cookies: true,
-                allow_loopback_self_signed: false,
                 max_response_bytes: limit,
                 deadline: Instant::now() + HTTP_REQUEST_DEADLINE,
             })

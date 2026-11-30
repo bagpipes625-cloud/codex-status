@@ -14,7 +14,7 @@ AppVersion={#AppVersion}
 AppPublisher={#AppPublisher}
 AppPublisherURL={#AppURL}
 AppSupportURL={#AppURL}/issues
-DefaultDirName={code:GetDefaultDirName}
+DefaultDirName={localappdata}\Programs\CodexStatus
 DisableDirPage=no
 UsePreviousAppDir=yes
 DefaultGroupName={#AppName}
@@ -49,12 +49,3 @@ Name: "{group}\Uninstall CodexStatus"; Filename: "{uninstallexe}"
 
 [Run]
 Filename: "{app}\{#AppExeName}"; Description: "Launch CodexStatus"; Flags: nowait postinstall skipifsilent
-
-[Code]
-function GetDefaultDirName(Param: String): String;
-begin
-  if DirExists('F:\') then
-    Result := 'F:\CodexStatus'
-  else
-    Result := ExpandConstant('{localappdata}\Programs\CodexStatus');
-end;

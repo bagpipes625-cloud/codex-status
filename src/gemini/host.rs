@@ -5,14 +5,13 @@
 //! on a lightweight background thread while receiving quota updates passively via
 //! the official `statusLine` command bridge.
 
-use crate::settings::write_json_atomic;
-use crate::winhttp::{ProxyMode, Session, Timeouts};
+use crate::settings::{write_bytes_atomic, write_json_atomic};
 use crate::winutil::wide0;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::{OsString, c_void};
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::FromRawHandle;
@@ -20,15 +19,14 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Instant;
 use windows::Win32::Foundation::{
-    CloseHandle, GlobalFree, HANDLE, HGLOBAL, INVALID_HANDLE_VALUE, STILL_ACTIVE,
+    CloseHandle, E_HANDLE, GlobalFree, HANDLE, HGLOBAL, WAIT_OBJECT_0,
 };
 use windows::Win32::Networking::WinHttp::{
-    WINHTTP_ACCESS_TYPE_NAMED_PROXY, WINHTTP_AUTO_DETECT_TYPE_DHCP, WINHTTP_AUTO_DETECT_TYPE_DNS_A,
-    WINHTTP_AUTOPROXY_AUTO_DETECT, WINHTTP_AUTOPROXY_CONFIG_URL, WINHTTP_AUTOPROXY_OPTIONS,
-    WINHTTP_CURRENT_USER_IE_PROXY_CONFIG, WINHTTP_PROXY_INFO,
-    WinHttpGetIEProxyConfigForCurrentUser, WinHttpGetProxyForUrl,
+    WINHTTP_CURRENT_USER_IE_PROXY_CONFIG, WinHttpGetIEProxyConfigForCurrentUser,
 };
-use windows::Win32::System::Console::{COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON};
+use windows::Win32::System::Console::{
+    COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole,
+};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
@@ -37,17 +35,18 @@ use windows::Win32::System::JobObjects::{
 use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::Threading::{
     CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
-    EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, InitializeProcThreadAttributeList,
-    LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION,
-    ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
-    UpdateProcThreadAttribute, WaitForSingleObject,
+    EXTENDED_STARTUPINFO_PRESENT, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
+    STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
-use windows::core::{PCWSTR, PWSTR, w};
+use windows::core::{PCWSTR, PWSTR};
 use winreg::RegKey;
 use winreg::enums::HKEY_CURRENT_USER;
 
 const PTY_COLS: i16 = 120;
 const PTY_ROWS: i16 = 30;
+const GRACEFUL_STOP_FIRST_WAIT_MS: u32 = 150;
+const GRACEFUL_STOP_SECOND_WAIT_MS: u32 = 650;
 const PROCESS_STOP_WAIT_MS: u32 = 2_000;
 
 #[derive(Debug, Clone)]
@@ -115,6 +114,8 @@ impl Drop for OwnedHandle {
 
 struct OwnedPseudoConsole(HPCON);
 
+unsafe impl Send for OwnedPseudoConsole {}
+
 impl Drop for OwnedPseudoConsole {
     fn drop(&mut self) {
         if self.0.0 != 0 {
@@ -171,18 +172,19 @@ impl Drop for ProcThreadAttrList {
     }
 }
 
-struct HostedAgy {
+pub(crate) struct HostedAgy {
     // Drop order matters: close JobObject first to terminate the entire process tree,
     // then close PseudoConsole so the output pipe hits EOF and the drain thread exits.
     job: Option<OwnedHandle>,
     pty: Option<OwnedPseudoConsole>,
-    pty_input_write: Option<OwnedHandle>,
+    pty_input_write: Option<File>,
     process: Option<OwnedHandle>,
     drain_thread: Option<thread::JoinHandle<()>>,
     #[cfg(test)]
     captured_output: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
     pid: u32,
     started_at: Instant,
+    cols_alt: bool,
 }
 
 impl HostedAgy {
@@ -190,25 +192,65 @@ impl HostedAgy {
         let Some(ref proc_handle) = self.process else {
             return false;
         };
-        let mut exit_code = 0u32;
-        let ok = unsafe { GetExitCodeProcess(proc_handle.raw(), &mut exit_code).is_ok() };
-        ok && exit_code == STILL_ACTIVE.0 as u32
+        unsafe { WaitForSingleObject(proc_handle.raw(), 0) != WAIT_OBJECT_0 }
+    }
+
+    /// Triggers a single alternating ConPTY resize (120 <-> 121 cols) to drive a zero-network
+    /// TUI redraw and `statusLine` refresh. Must only be called on the UI thread.
+    pub(crate) fn nudge_statusline(&mut self) -> windows::core::Result<()> {
+        if !self.is_alive() {
+            return Err(windows::core::Error::from_hresult(E_HANDLE));
+        }
+        let Some(ref pty) = self.pty else {
+            return Err(windows::core::Error::from_hresult(E_HANDLE));
+        };
+        let cols = if self.cols_alt { PTY_COLS } else { PTY_COLS + 1 };
+        unsafe {
+            ResizePseudoConsole(pty.0, COORD { X: cols, Y: PTY_ROWS })?;
+        }
+        self.cols_alt = !self.cols_alt;
+        Ok(())
+    }
+
+    fn try_graceful_exit(&mut self) {
+        if !self.is_alive() {
+            return;
+        }
+        let (Some(proc_handle), Some(input_write)) =
+            (self.process.as_ref(), self.pty_input_write.as_mut())
+        else {
+            return;
+        };
+        let proc_raw = proc_handle.raw();
+        let _ = input_write.write_all(&[0x03_u8]);
+        let _ = input_write.flush();
+        if unsafe { WaitForSingleObject(proc_raw, GRACEFUL_STOP_FIRST_WAIT_MS) } == WAIT_OBJECT_0 {
+            return;
+        }
+        let _ = input_write.write_all(&[0x03_u8]);
+        let _ = input_write.flush();
+        unsafe {
+            let _ = WaitForSingleObject(proc_raw, GRACEFUL_STOP_SECOND_WAIT_MS);
+        }
     }
 
     fn shutdown(&mut self) {
-        // 1. Closing the kill-on-close JobObject immediately terminates agy.exe and all descendants.
+        // 1. Attempt a brief graceful exit (Ctrl+C via PTY stdin) before hard termination so
+        //    agy can flush session/state files cleanly.
+        self.try_graceful_exit();
+        // 2. Closing the kill-on-close JobObject terminates agy.exe and any remaining descendants.
         self.job = None;
-        // 2. Closing the PseudoConsole releases conhost and causes pty_output_read to hit EOF.
+        // 3. Closing the PseudoConsole releases conhost and causes pty_output_read to hit EOF.
         self.pty = None;
-        // 3. Close our write end of PTY stdin.
+        // 4. Close our write end of PTY stdin.
         self.pty_input_write = None;
-        // 4. Reap process handle with a bounded wait.
+        // 5. Reap process handle with a bounded wait.
         if let Some(proc_handle) = self.process.take() {
             unsafe {
                 let _ = WaitForSingleObject(proc_handle.raw(), PROCESS_STOP_WAIT_MS);
             }
         }
-        // 5. Join the output drain thread (already unblocked by ClosePseudoConsole).
+        // 6. Join the output drain thread (already unblocked by ClosePseudoConsole).
         if let Some(handle) = self.drain_thread.take() {
             let _ = handle.join();
         }
@@ -229,6 +271,10 @@ pub struct GeminiHost {
 impl GeminiHost {
     pub fn new(config: AgyHostConfig) -> Self {
         Self { config, session: None }
+    }
+
+    pub fn config(&self) -> &AgyHostConfig {
+        &self.config
     }
 
     pub fn quota_path(&self) -> &Path {
@@ -275,20 +321,43 @@ impl GeminiHost {
         if self.is_running() {
             return Ok(());
         }
-        let agy_exe = resolve_agy_binary().ok_or(HostError::AgyNotFound)?;
-        let session = spawn_hosted_agy(&agy_exe, &self.config)?;
+        let session = spawn_hosted_agy_from_config(&self.config)?;
         self.session = Some(session);
         Ok(())
+    }
+
+    pub(crate) fn install_session(&mut self, session: HostedAgy) -> Option<HostedAgy> {
+        self.session.replace(session)
+    }
+
+    pub(crate) fn take_session(&mut self) -> Option<HostedAgy> {
+        self.session.take()
+    }
+
+    pub(crate) fn nudge_statusline(&mut self) -> windows::core::Result<()> {
+        if !self.is_running() {
+            return Err(windows::core::Error::from_hresult(E_HANDLE));
+        }
+        let Some(ref mut session) = self.session else {
+            return Err(windows::core::Error::from_hresult(E_HANDLE));
+        };
+        session.nudge_statusline()
     }
 
     pub fn stop(&mut self) {
         self.session = None;
     }
 
+    #[allow(dead_code)]
     pub fn restart(&mut self) -> Result<(), HostError> {
         self.stop();
         self.start()
     }
+}
+
+pub(crate) fn spawn_hosted_agy_from_config(config: &AgyHostConfig) -> Result<HostedAgy, HostError> {
+    let agy_exe = resolve_agy_binary().ok_or(HostError::AgyNotFound)?;
+    spawn_hosted_agy(&agy_exe, config)
 }
 
 impl Drop for GeminiHost {
@@ -298,29 +367,48 @@ impl Drop for GeminiHost {
 }
 
 const BRIDGE_SCRIPT_NAME: &str = "bridge.cmd";
+const ENV_BRIDGE_EXE: &str = "CODEX_STATUS_BRIDGE_EXE";
+const ENV_QUOTA_PATH: &str = "CODEX_STATUS_QUOTA_PATH";
 
-fn escape_cmd_path(path: &Path) -> String {
-    path.to_string_lossy().replace('%', "%%")
-}
-
-pub fn build_bridge_script_content(bridge_exe: &Path, quota_path: &Path) -> String {
-    format!(
-        "@echo off\r\nchcp 65001 >nul\r\n\"{}\" --statusline-bridge \"{}\"\r\n",
-        escape_cmd_path(bridge_exe),
-        escape_cmd_path(quota_path),
-    )
+pub fn build_bridge_script_content() -> &'static str {
+    "@echo off\r\nsetlocal DisableDelayedExpansion\r\n\"%CODEX_STATUS_BRIDGE_EXE%\" --statusline-bridge \"%CODEX_STATUS_QUOTA_PATH%\"\r\n"
 }
 
 pub fn build_statusline_settings_json(workspace_dir: &Path) -> Value {
+    let bridge_script_path = workspace_dir.join(BRIDGE_SCRIPT_NAME);
     json!({
         "trustedWorkspaces": [workspace_dir.to_string_lossy()],
         "statusLine": {
             "type": "command",
-            "command": BRIDGE_SCRIPT_NAME,
+            "command": bridge_script_path.to_string_lossy(),
             "enabled": true,
             "stack_with_default": false
         }
     })
+}
+
+struct DrainGuard {
+    pty: Option<OwnedPseudoConsole>,
+    drain_thread: Option<thread::JoinHandle<()>>,
+}
+
+impl DrainGuard {
+    fn into_parts(mut self) -> (OwnedPseudoConsole, thread::JoinHandle<()>) {
+        let pty = self.pty.take().expect("pty present");
+        let drain_thread = self.drain_thread.take().expect("drain thread present");
+        (pty, drain_thread)
+    }
+}
+
+impl Drop for DrainGuard {
+    fn drop(&mut self) {
+        // ClosePseudoConsole first so conhost exits and the output pipe hits EOF,
+        // then join the drain thread so no error path can stall or leak.
+        self.pty = None;
+        if let Some(handle) = self.drain_thread.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 fn spawn_hosted_agy(agy_exe: &Path, config: &AgyHostConfig) -> Result<HostedAgy, HostError> {
@@ -330,8 +418,8 @@ fn spawn_hosted_agy(agy_exe: &Path, config: &AgyHostConfig) -> Result<HostedAgy,
     }
 
     let bridge_script_path = config.workspace_dir.join(BRIDGE_SCRIPT_NAME);
-    let bridge_script = build_bridge_script_content(&config.bridge_exe, &config.quota_path);
-    fs::write(&bridge_script_path, bridge_script.as_bytes())?;
+    let bridge_script = build_bridge_script_content();
+    write_bytes_atomic(&bridge_script_path, bridge_script.as_bytes())?;
 
     let settings_json = build_statusline_settings_json(&config.workspace_dir);
     write_json_atomic(&config.settings_path, &settings_json)?;
@@ -343,14 +431,14 @@ fn spawn_hosted_agy(agy_exe: &Path, config: &AgyHostConfig) -> Result<HostedAgy,
         CreatePipe(&mut pty_in_read, &mut pty_in_write, None, 0)?;
     }
     let pty_in_read = OwnedHandle(pty_in_read);
-    let pty_in_write = OwnedHandle(pty_in_write);
+    let mut pty_in_write = OwnedHandle(pty_in_write);
 
     let mut pty_out_read = HANDLE::default();
     let mut pty_out_write = HANDLE::default();
     unsafe {
         CreatePipe(&mut pty_out_read, &mut pty_out_write, None, 0)?;
     }
-    let pty_out_read = OwnedHandle(pty_out_read);
+    let mut pty_out_read = OwnedHandle(pty_out_read);
     let pty_out_write = OwnedHandle(pty_out_write);
 
     let hpc = unsafe {
@@ -367,7 +455,48 @@ fn spawn_hosted_agy(agy_exe: &Path, config: &AgyHostConfig) -> Result<HostedAgy,
     drop(pty_in_read);
     drop(pty_out_write);
 
-    let attr_list = ProcThreadAttrList::new_with_pseudoconsole(pty.0)?;
+    // Start the ConPTY output drain thread BEFORE spawning the child process so every
+    // subsequent error path (and ClosePseudoConsole) is guaranteed to have an active reader.
+    #[cfg(test)]
+    let captured_output = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    #[cfg(test)]
+    let captured_for_thread = captured_output.clone();
+    let raw_read = pty_out_read.take();
+    let mut pipe = unsafe { File::from_raw_handle(raw_read.0) };
+    let drain_thread = match thread::Builder::new()
+        .name("codex-status-agy-pty-drain".to_owned())
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                match pipe.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        #[cfg(test)]
+                        if let Ok(mut guard) = captured_for_thread.lock()
+                            && guard.len() < 8192
+                        {
+                            let take = n.min(8192 - guard.len());
+                            guard.extend_from_slice(&buf[..take]);
+                        }
+                        #[cfg(not(test))]
+                        let _ = n;
+                    }
+                }
+            }
+        }) {
+        Ok(handle) => handle,
+        Err(err) => {
+            // Drop `pty` after releasing the read end (already moved into closure and dropped on
+            // spawn failure), so ClosePseudoConsole cannot block on a full output pipe.
+            drop(pty);
+            return Err(HostError::Io(err));
+        }
+    };
+    let drain_guard = DrainGuard { pty: Some(pty), drain_thread: Some(drain_thread) };
+
+    let attr_list =
+        ProcThreadAttrList::new_with_pseudoconsole(drain_guard.pty.as_ref().expect("pty").0)?;
     let mut startup_info = STARTUPINFOEXW::default();
     startup_info.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
     // Set STARTF_USESTDHANDLES with null std handles so Windows binds the child's
@@ -380,7 +509,7 @@ fn spawn_hosted_agy(agy_exe: &Path, config: &AgyHostConfig) -> Result<HostedAgy,
         format!("\"{}\" --settings \"{}\"", agy_exe.display(), config.settings_path.display());
     let mut cmd_wide = wide0(&cmd_str);
     let cwd_wide = wide0(&config.workspace_dir);
-    let env_block = build_child_environment();
+    let env_block = build_child_environment(config);
 
     let mut proc_info = PROCESS_INFORMATION::default();
     unsafe {
@@ -397,6 +526,7 @@ fn spawn_hosted_agy(agy_exe: &Path, config: &AgyHostConfig) -> Result<HostedAgy,
             &mut proc_info,
         )?;
     }
+    drop(attr_list);
 
     let process_handle = OwnedHandle(proc_info.hProcess);
     let thread_handle = OwnedHandle(proc_info.hThread);
@@ -424,49 +554,19 @@ fn spawn_hosted_agy(agy_exe: &Path, config: &AgyHostConfig) -> Result<HostedAgy,
     }
     drop(thread_handle);
 
-    // Spawn a lightweight background thread to continuously drain ConPTY output
-    // so the pipe buffer never fills up and stalls the interactive TUI.
-    let mut out_read_for_thread = pty_out_read;
-    let raw_read = out_read_for_thread.take();
-    let mut pipe = unsafe { File::from_raw_handle(raw_read.0) };
-    #[cfg(test)]
-    let captured_output = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-    #[cfg(test)]
-    let captured_for_thread = captured_output.clone();
-    let drain_thread = thread::Builder::new()
-        .name("codex-status-agy-pty-drain".to_owned())
-        .stack_size(128 * 1024)
-        .spawn(move || {
-            let mut buf = [0u8; 4096];
-            loop {
-                match pipe.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        #[cfg(test)]
-                        if let Ok(mut guard) = captured_for_thread.lock()
-                            && guard.len() < 8192
-                        {
-                            let take = n.min(8192 - guard.len());
-                            guard.extend_from_slice(&buf[..take]);
-                        }
-                        #[cfg(not(test))]
-                        let _ = n;
-                    }
-                }
-            }
-        })
-        .ok();
-
+    let (pty, drain_thread) = drain_guard.into_parts();
+    let pty_input_write = unsafe { File::from_raw_handle(pty_in_write.take().0) };
     Ok(HostedAgy {
         job: Some(job),
         pty: Some(pty),
-        pty_input_write: Some(pty_in_write),
+        pty_input_write: Some(pty_input_write),
         process: Some(process_handle),
-        drain_thread,
+        drain_thread: Some(drain_thread),
         #[cfg(test)]
         captured_output,
         pid,
         started_at: Instant::now(),
+        cols_alt: false,
     })
 }
 
@@ -486,7 +586,7 @@ fn assign_kill_on_close_job(process: HANDLE) -> windows::core::Result<OwnedHandl
     }
 }
 
-fn build_child_environment() -> Vec<u16> {
+fn build_child_environment(config: &AgyHostConfig) -> Vec<u16> {
     let mut vars: BTreeMap<String, (OsString, OsString)> = BTreeMap::new();
     for (k, v) in std::env::vars_os() {
         let upper = k.to_string_lossy().to_ascii_uppercase();
@@ -500,18 +600,34 @@ fn build_child_environment() -> Vec<u16> {
         "AGY_CLI_DISABLE_AUTO_UPDATE".to_owned(),
         (OsString::from("AGY_CLI_DISABLE_AUTO_UPDATE"), OsString::from("1")),
     );
+    // Pass Unicode paths via UTF-16 environment block so pure-ASCII bridge.cmd never needs `chcp`.
+    vars.insert(
+        ENV_BRIDGE_EXE.to_owned(),
+        (OsString::from(ENV_BRIDGE_EXE), config.bridge_exe.as_os_str().to_os_string()),
+    );
+    vars.insert(
+        ENV_QUOTA_PATH.to_owned(),
+        (OsString::from(ENV_QUOTA_PATH), config.quota_path.as_os_str().to_os_string()),
+    );
 
     let has_env_proxy =
         ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"].iter().any(|key| vars.contains_key(*key));
-    if !has_env_proxy && let Some(proxy) = resolve_windows_proxy_for_url() {
+    if !has_env_proxy && let Some(resolved) = resolve_static_windows_proxy() {
         vars.insert(
             "HTTP_PROXY".to_owned(),
-            (OsString::from("HTTP_PROXY"), OsString::from(&proxy)),
+            (OsString::from("HTTP_PROXY"), OsString::from(&resolved.server)),
         );
         vars.insert(
             "HTTPS_PROXY".to_owned(),
-            (OsString::from("HTTPS_PROXY"), OsString::from(&proxy)),
+            (OsString::from("HTTPS_PROXY"), OsString::from(&resolved.server)),
         );
+        if !vars.contains_key("NO_PROXY") {
+            let no_proxy = format_no_proxy(resolved.bypass.as_deref());
+            vars.insert(
+                "NO_PROXY".to_owned(),
+                (OsString::from("NO_PROXY"), OsString::from(no_proxy)),
+            );
+        }
     }
 
     let mut block = Vec::new();
@@ -531,6 +647,9 @@ fn build_child_environment() -> Vec<u16> {
 pub fn resolve_agy_binary() -> Option<PathBuf> {
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
+            if !dir.is_absolute() {
+                continue;
+            }
             let candidate = dir.join("agy.exe");
             if candidate.is_file() {
                 return Some(candidate);
@@ -539,7 +658,7 @@ pub fn resolve_agy_binary() -> Option<PathBuf> {
     }
     if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
         let candidate = PathBuf::from(local_app_data).join("agy").join("bin").join("agy.exe");
-        if candidate.is_file() {
+        if candidate.is_absolute() && candidate.is_file() {
             return Some(candidate);
         }
     }
@@ -557,62 +676,28 @@ fn pwstr_to_string_and_free(ptr: PWSTR) -> Option<String> {
     text.filter(|s| !s.trim().is_empty())
 }
 
-fn resolve_windows_proxy_for_url() -> Option<String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StaticWindowsProxy {
+    server: String,
+    bypass: Option<String>,
+}
+
+/// Reads only the static fixed Windows proxy (IE `lpszProxy` / registry `ProxyServer`) and its
+/// bypass list without triggering WPAD/PAC auto-discovery or network probes.
+fn resolve_static_windows_proxy() -> Option<StaticWindowsProxy> {
     let mut ie_config = WINHTTP_CURRENT_USER_IE_PROXY_CONFIG::default();
-    if unsafe { WinHttpGetIEProxyConfigForCurrentUser(&mut ie_config) }.is_err() {
-        return read_windows_system_proxy();
-    }
-    let auto_detect = ie_config.fAutoDetect.as_bool();
-    let auto_config_url = pwstr_to_string_and_free(ie_config.lpszAutoConfigUrl);
-    let fixed_proxy = pwstr_to_string_and_free(ie_config.lpszProxy);
-    let _ = pwstr_to_string_and_free(ie_config.lpszProxyBypass);
-
-    if let Some(proxy) = fixed_proxy.as_deref().and_then(normalize_proxy_server) {
-        return Some(proxy);
-    }
-
-    if auto_config_url.is_some() || auto_detect {
-        let session =
-            Session::open("CodexStatus Proxy Resolver", ProxyMode::NoProxy, Timeouts::API).ok()?;
-        let pac_wide: Option<Vec<u16>> = auto_config_url.as_deref().map(wide0);
-        let mut options =
-            WINHTTP_AUTOPROXY_OPTIONS { fAutoLogonIfChallenged: true.into(), ..Default::default() };
-        if let Some(ref wide) = pac_wide {
-            options.dwFlags = WINHTTP_AUTOPROXY_CONFIG_URL;
-            options.lpszAutoConfigUrl = PCWSTR(wide.as_ptr());
-        } else {
-            options.dwFlags = WINHTTP_AUTOPROXY_AUTO_DETECT;
-            options.dwAutoDetectFlags =
-                WINHTTP_AUTO_DETECT_TYPE_DHCP | WINHTTP_AUTO_DETECT_TYPE_DNS_A;
-        }
-        for probe_url in
-            [w!("https://antigravity.google/"), w!("https://cloudcode-pa.googleapis.com/")]
-        {
-            let mut proxy_info = WINHTTP_PROXY_INFO::default();
-            let ok = unsafe {
-                WinHttpGetProxyForUrl(
-                    session.raw_handle(),
-                    probe_url,
-                    &mut options,
-                    &mut proxy_info,
-                )
-                .is_ok()
-            };
-            let resolved = pwstr_to_string_and_free(proxy_info.lpszProxy);
-            let _ = pwstr_to_string_and_free(proxy_info.lpszProxyBypass);
-            if ok
-                && proxy_info.dwAccessType == WINHTTP_ACCESS_TYPE_NAMED_PROXY
-                && let Some(proxy) = resolved.as_deref().and_then(normalize_proxy_server)
-            {
-                return Some(proxy);
-            }
+    if unsafe { WinHttpGetIEProxyConfigForCurrentUser(&mut ie_config) }.is_ok() {
+        let _ = pwstr_to_string_and_free(ie_config.lpszAutoConfigUrl);
+        let fixed_proxy = pwstr_to_string_and_free(ie_config.lpszProxy);
+        let bypass = pwstr_to_string_and_free(ie_config.lpszProxyBypass);
+        if let Some(server) = fixed_proxy.as_deref().and_then(normalize_proxy_server) {
+            return Some(StaticWindowsProxy { server, bypass });
         }
     }
-
     read_windows_system_proxy()
 }
 
-fn read_windows_system_proxy() -> Option<String> {
+fn read_windows_system_proxy() -> Option<StaticWindowsProxy> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let key =
         hkcu.open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings").ok()?;
@@ -621,7 +706,34 @@ fn read_windows_system_proxy() -> Option<String> {
         return None;
     }
     let server: String = key.get_value("ProxyServer").ok()?;
-    normalize_proxy_server(&server)
+    let server = normalize_proxy_server(&server)?;
+    let bypass: Option<String> =
+        key.get_value::<String, _>("ProxyOverride").ok().filter(|s| !s.trim().is_empty());
+    Some(StaticWindowsProxy { server, bypass })
+}
+
+pub(super) fn format_no_proxy(raw_bypass: Option<&str>) -> String {
+    let mut entries: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut push = |item: &str| {
+        let trimmed = item.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("<local>") {
+            return;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if seen.insert(lower) {
+            entries.push(trimmed.to_owned());
+        }
+    };
+    if let Some(raw) = raw_bypass {
+        for part in raw.split([';', ',']) {
+            push(part);
+        }
+    }
+    for required in ["localhost", "127.0.0.1", "::1"] {
+        push(required);
+    }
+    entries.join(",")
 }
 
 pub(super) fn normalize_proxy_server(raw: &str) -> Option<String> {
@@ -710,9 +822,6 @@ pub(super) fn normalize_proxy_server(raw: &str) -> Option<String> {
     None
 }
 
-// Compile-time check that INVALID_HANDLE_VALUE is available if needed.
-const _: HANDLE = INVALID_HANDLE_VALUE;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -785,5 +894,129 @@ mod tests {
         let out = reader.join().unwrap();
         let text = String::from_utf8_lossy(&out);
         assert!(text.contains("CONPTY_OK"), "unexpected conpty output: {text:?}");
+    }
+
+    #[test]
+    fn bridge_script_and_settings_use_absolute_path_without_chcp() {
+        let workspace = Path::new(r"C:\Users\Alice Bob\AppData\Local\CodexStatus\agy-workspace");
+
+        let script = build_bridge_script_content();
+        assert!(script.is_ascii());
+        assert!(!script.to_ascii_lowercase().contains("chcp"));
+        assert!(script.contains("setlocal DisableDelayedExpansion"));
+        assert!(script.contains("%CODEX_STATUS_BRIDGE_EXE%"));
+        assert!(script.contains("%CODEX_STATUS_QUOTA_PATH%"));
+        assert!(script.contains("--statusline-bridge"));
+
+        let settings = build_statusline_settings_json(workspace);
+        let command = settings["statusLine"]["command"].as_str().unwrap();
+        assert_eq!(
+            command,
+            r"C:\Users\Alice Bob\AppData\Local\CodexStatus\agy-workspace\bridge.cmd"
+        );
+    }
+
+    #[test]
+    fn format_no_proxy_normalizes_bypass_and_always_includes_loopback() {
+        assert_eq!(format_no_proxy(None), "localhost,127.0.0.1,::1");
+        assert_eq!(
+            format_no_proxy(Some("*.corp.local; <local>; localhost; 10.0.0.0/8; LOCALHOST")),
+            "*.corp.local,localhost,10.0.0.0/8,127.0.0.1,::1"
+        );
+    }
+
+    #[test]
+    fn hosted_conpty_nudge_alternates_width_and_detects_exit_code_259() {
+        let mut pty_in_read = HANDLE::default();
+        let mut pty_in_write = HANDLE::default();
+        unsafe { CreatePipe(&mut pty_in_read, &mut pty_in_write, None, 0).unwrap() };
+        let pty_in_read = OwnedHandle(pty_in_read);
+        let mut pty_in_write = OwnedHandle(pty_in_write);
+
+        let mut pty_out_read = HANDLE::default();
+        let mut pty_out_write = HANDLE::default();
+        unsafe { CreatePipe(&mut pty_out_read, &mut pty_out_write, None, 0).unwrap() };
+        let mut pty_out_read = OwnedHandle(pty_out_read);
+        let pty_out_write = OwnedHandle(pty_out_write);
+
+        let hpc = unsafe {
+            CreatePseudoConsole(
+                COORD { X: PTY_COLS, Y: PTY_ROWS },
+                pty_in_read.raw(),
+                pty_out_write.raw(),
+                0,
+            )
+            .unwrap()
+        };
+        let pty = OwnedPseudoConsole(hpc);
+        drop(pty_in_read);
+        drop(pty_out_write);
+
+        let raw_read = pty_out_read.take();
+        let mut pipe = unsafe { File::from_raw_handle(raw_read.0) };
+        let drain_thread = thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while matches!(pipe.read(&mut buf), Ok(n) if n > 0) {}
+        });
+
+        let attr_list = ProcThreadAttrList::new_with_pseudoconsole(pty.0).unwrap();
+        let mut startup_info = STARTUPINFOEXW::default();
+        startup_info.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        startup_info.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup_info.lpAttributeList = attr_list.ptr;
+
+        // Exit with 259 (STILL_ACTIVE) after a short pause so we can verify both alternating
+        // resize while alive and WaitForSingleObject exit detection after exit code 259.
+        let mut cmd_wide = wide0("cmd.exe /C ping -n 2 127.0.0.1 >nul & exit /b 259");
+        let mut proc_info = PROCESS_INFORMATION::default();
+        unsafe {
+            CreateProcessW(
+                PCWSTR::null(),
+                Some(PWSTR(cmd_wide.as_mut_ptr())),
+                None,
+                None,
+                false,
+                EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED,
+                None,
+                PCWSTR::null(),
+                &startup_info.StartupInfo,
+                &mut proc_info,
+            )
+            .unwrap();
+        }
+        drop(attr_list);
+        let process_handle = OwnedHandle(proc_info.hProcess);
+        let thread_handle = OwnedHandle(proc_info.hThread);
+        let job = assign_kill_on_close_job(process_handle.raw()).unwrap();
+        assert_ne!(unsafe { ResumeThread(thread_handle.raw()) }, u32::MAX);
+        drop(thread_handle);
+
+        let pty_input_write = unsafe { File::from_raw_handle(pty_in_write.take().0) };
+        let mut hosted = HostedAgy {
+            job: Some(job),
+            pty: Some(pty),
+            pty_input_write: Some(pty_input_write),
+            process: Some(process_handle),
+            drain_thread: Some(drain_thread),
+            captured_output: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            pid: proc_info.dwProcessId,
+            started_at: Instant::now(),
+            cols_alt: false,
+        };
+
+        assert!(hosted.is_alive());
+        hosted.nudge_statusline().unwrap();
+        assert!(hosted.cols_alt);
+        hosted.nudge_statusline().unwrap();
+        assert!(!hosted.cols_alt);
+
+        let proc_raw = hosted.process.as_ref().unwrap().raw();
+        unsafe {
+            let _ = WaitForSingleObject(proc_raw, 5_000);
+        }
+        // Exit code 259 (STILL_ACTIVE) must NOT fool is_alive().
+        assert!(!hosted.is_alive());
+        assert!(hosted.nudge_statusline().is_err());
+        hosted.shutdown();
     }
 }

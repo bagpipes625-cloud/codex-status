@@ -122,6 +122,7 @@ impl AppState {
         let menu = owned_menu.0;
         let startup_enabled = startup::is_enabled();
         let gemini_host_running = self.gemini_host_running();
+        let gemini_host_starting = self.gemini_host_starting();
         let options = provider_menu_options(self.settings.provider, gemini_host_running);
         unsafe {
             let allow_provider_switch = !self.reset_panel.busy;
@@ -148,7 +149,7 @@ impl AppState {
             append(menu, CMD_USAGE, usage_label, false)?;
             if options.show_gemini_host_controls {
                 separator(menu)?;
-                let toggle_label = if gemini_host_running {
+                let toggle_label = if gemini_host_running || gemini_host_starting {
                     self.locale.text("Stop built-in agy", "停止内置 agy")
                 } else {
                     self.locale.text("Start built-in agy", "启动内置 agy")
@@ -294,9 +295,14 @@ impl AppState {
             let _ = InvalidateRect(Some(self.flyout), None, false);
         }
         if next == ProviderKind::Gemini {
+            if self.settings.gemini_host_enabled {
+                self.request_start_gemini_host(false);
+            }
             self.refresh_gemini_local(false);
             return;
         }
+        // Built-in agy only runs in Gemini mode: stop it immediately when switching back to Codex.
+        self.stop_gemini_host_async();
         let stale = self.active_slot().display.snapshot.as_ref().is_none_or(|snapshot| {
             let max_age = i64::from(self.settings.refresh_minutes).saturating_mul(60);
             Utc::now().timestamp().saturating_sub(snapshot.fetched_at) >= max_age

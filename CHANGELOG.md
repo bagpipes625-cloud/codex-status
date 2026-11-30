@@ -2,6 +2,12 @@
 
 All notable changes to CodexStatus are documented here.
 
+## [Unreleased]
+
+- Drive zero-network `statusLine` refreshes in the hidden ConPTY `agy` host via single alternating `ResizePseudoConsole` nudges (`120 <-> 121` cols) on a 120-second `TIMER_CARD` fallback, manual refresh, flyout open (>30s stale), and wake-from-sleep, with 3-strike unresponsive detection (no auto-restart storm) and separate `content_changed_at` vs `updated_at` timestamps in `agy-quota.json`.
+- Restrict the built-in `agy` host to `Gemini` mode only (stopping it asynchronously when switching to `Codex` and auto-starting when switching back to `Gemini` if enabled), move host startup/shutdown off the UI thread with generation-guarded concurrency control, attempt graceful Ctrl+C exit (up to 800 ms) before `JobObject` teardown, and tighten proxy injection to static Windows proxy settings plus `NO_PROXY` (`localhost,127.0.0.1,::1`) without WPAD/PAC auto-discovery.
+- Remove the `F:\` special-case default install path from `installer/CodexStatus.iss` (always defaulting to `{localappdata}\Programs\CodexStatus`), switch `statusLine.command` to an absolute pure-ASCII `bridge.cmd` (passing Unicode paths via UTF-16 environment variables, removing `chcp 65001`, atomic writes), harden `ReplaceFileW` 1176/1177 fallback with `MoveFileExW`, use `WaitForSingleObject` for `is_alive()`, bound quota reads with `take(MAX + 1)` and future-clock-skew checks, skip malformed single buckets, filter relative `PATH` entries, add an explicit runtime `Codex` guard in `spawn_refresh_worker`, and remove unused loopback self-signed TLS and `active_process_limit` dead code.
+
 ## [0.6.22] - 2026-11-30
 
 - Replace headless `agy -p /usage` polling and legacy local `language_server` discovery with a hidden Windows ConPTY host (`agy.exe --settings <temp_settings.json>`) plus an official `statusLine` command bridge (`--statusline-bridge <output_path>`), leaving global `~/.gemini/antigravity-cli/settings.json` untouched.

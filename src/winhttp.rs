@@ -1,16 +1,13 @@
-//! Shared WinHTTP RAII client for official API reads, local loopback probes, and updater downloads.
+//! Shared WinHTTP RAII client for official API reads and updater downloads.
 
 use crate::winutil::wide0;
 use std::ffi::c_void;
 use std::ptr;
 use std::time::{Duration, Instant};
 use windows::Win32::Networking::WinHttp::{
-    ERROR_WINHTTP_TIMEOUT, SECURITY_FLAG_IGNORE_CERT_CN_INVALID,
-    SECURITY_FLAG_IGNORE_CERT_DATE_INVALID, SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE,
-    SECURITY_FLAG_IGNORE_UNKNOWN_CA, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-    WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_DISABLE_COOKIES, WINHTTP_DISABLE_REDIRECTS,
-    WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_DISABLE_FEATURE,
-    WINHTTP_OPTION_SECURITY_FLAGS, WINHTTP_QUERY_CUSTOM, WINHTTP_QUERY_FLAG_NUMBER,
+    ERROR_WINHTTP_TIMEOUT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_DISABLE_COOKIES,
+    WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS,
+    WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_QUERY_CUSTOM, WINHTTP_QUERY_FLAG_NUMBER,
     WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
     WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
     WinHttpSetOption, WinHttpSetTimeouts,
@@ -24,7 +21,6 @@ const MAX_RETRY_AFTER_SECS: u64 = 86_400;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProxyMode {
     Automatic,
-    NoProxy,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,7 +108,6 @@ pub struct Request<'a> {
     pub body: Option<&'a [u8]>,
     pub allow_redirects: bool,
     pub disable_cookies: bool,
-    pub allow_loopback_self_signed: bool,
     pub max_response_bytes: usize,
     pub deadline: Instant,
 }
@@ -126,7 +121,6 @@ impl Session {
         let agent = wide0(user_agent);
         let access_type = match proxy {
             ProxyMode::Automatic => WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            ProxyMode::NoProxy => WINHTTP_ACCESS_TYPE_NO_PROXY,
         };
         let handle = unsafe {
             InternetHandle::from_raw(WinHttpOpen(
@@ -149,14 +143,7 @@ impl Session {
         Ok(Self { handle, timeouts })
     }
 
-    pub fn raw_handle(&self) -> *mut c_void {
-        self.handle.as_raw()
-    }
-
     pub fn send(&self, request: &Request<'_>) -> Result<Vec<u8>, WinHttpError> {
-        if request.allow_loopback_self_signed && !is_loopback_host(request.host) {
-            return Err(WinHttpError::InvalidConfig);
-        }
         let host = wide0(request.host);
         let connection = unsafe {
             InternetHandle::from_raw(WinHttpConnect(
@@ -189,21 +176,6 @@ impl Session {
                     Some(req.as_raw()),
                     WINHTTP_OPTION_DISABLE_FEATURE,
                     Some(&disabled.to_ne_bytes()),
-                )?;
-            }
-        }
-        if request.secure && request.allow_loopback_self_signed {
-            // Scoped strictly to loopback hosts verified above (e.g. Antigravity's
-            // ephemeral local language server certificate).
-            let security_flags = SECURITY_FLAG_IGNORE_UNKNOWN_CA
-                | SECURITY_FLAG_IGNORE_CERT_CN_INVALID
-                | SECURITY_FLAG_IGNORE_CERT_DATE_INVALID
-                | SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
-            unsafe {
-                WinHttpSetOption(
-                    Some(req.as_raw()),
-                    WINHTTP_OPTION_SECURITY_FLAGS,
-                    Some(&security_flags.to_ne_bytes()),
                 )?;
             }
         }
@@ -284,10 +256,6 @@ fn disable_feature_flags(allow_redirects: bool, disable_cookies: bool) -> u32 {
         flags |= WINHTTP_DISABLE_COOKIES;
     }
     flags
-}
-
-fn is_loopback_host(host: &str) -> bool {
-    matches!(host, "127.0.0.1" | "::1") || host.eq_ignore_ascii_case("localhost")
 }
 
 fn apply_deadline_timeouts(
@@ -415,35 +383,6 @@ mod tests {
             parse_retry_after("Tue, 14 Nov 2023 22:00:00 GMT", now),
             Duration::from_secs(60)
         );
-    }
-
-    #[test]
-    fn loopback_self_signed_policy_rejects_remote_hosts() {
-        assert!(is_loopback_host("127.0.0.1"));
-        assert!(is_loopback_host("localhost"));
-        assert!(is_loopback_host("LOCALHOST"));
-        assert!(is_loopback_host("::1"));
-        assert!(!is_loopback_host("chatgpt.com"));
-        assert!(!is_loopback_host("api.github.com"));
-
-        let session = Session::open("CodexStatus test", ProxyMode::NoProxy, Timeouts::API).unwrap();
-        let error = session
-            .send(&Request {
-                method: "GET",
-                host: "chatgpt.com",
-                port: 443,
-                path: "/",
-                secure: true,
-                headers: "",
-                body: None,
-                allow_redirects: false,
-                disable_cookies: true,
-                allow_loopback_self_signed: true,
-                max_response_bytes: 1024,
-                deadline: Instant::now() + Duration::from_secs(1),
-            })
-            .unwrap_err();
-        assert!(matches!(error, WinHttpError::InvalidConfig));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use crate::model::{
     ParseError, QuotaSnapshot, TokenUsageSnapshot, parse_snapshot, parse_token_usage,
 };
-use crate::process::{IsolatedChild, IsolationPolicy, ProcessError};
+use crate::process::{IsolatedChild, ProcessError};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -240,12 +240,10 @@ fn with_session_observed<T>(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut isolated = IsolatedChild::spawn(&mut cmd, IsolationPolicy::PROCESS_TREE).map_err(
-        |error| match error {
-            ProcessError::Spawn(source) => AppServerError::Spawn(source),
-            ProcessError::Isolation(message) => AppServerError::ProcessIsolation(message),
-        },
-    )?;
+    let mut isolated = IsolatedChild::spawn(&mut cmd).map_err(|error| match error {
+        ProcessError::Spawn(source) => AppServerError::Spawn(source),
+        ProcessError::Isolation(message) => AppServerError::ProcessIsolation(message),
+    })?;
     let stdout = isolated.child.stdout.take().ok_or(AppServerError::Closed)?;
     let stderr = isolated.child.stderr.take().ok_or(AppServerError::Closed)?;
     let mut stdin = isolated.child.stdin.take().ok_or(AppServerError::Closed)?;

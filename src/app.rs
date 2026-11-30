@@ -103,6 +103,7 @@ const WM_PREWARM_FLYOUT: u32 = WM_APP + 6;
 const WM_RESTORE_TRAY: u32 = WM_APP + 7;
 const WM_RECONCILE_DISPLAY: u32 = WM_APP + 8;
 const WM_RECONCILE_FLYOUT: u32 = WM_APP + 9;
+const WM_GEMINI_HOST_STARTED: u32 = WM_APP + 10;
 
 const TIMER_REFRESH: usize = 1;
 const TIMER_STARTUP: usize = 2;
@@ -115,6 +116,10 @@ const REFRESH_ANIMATION_INTERVAL_MS: u32 = 16;
 const RESET_RESULT_POLL_INTERVAL_MS: u32 = 250;
 const GEMINI_FAST_SYNC_INTERVAL_MS: u32 = 2_000;
 const GEMINI_FAST_SYNC_WINDOW: Duration = Duration::from_secs(30);
+const GEMINI_NUDGE_INTERVAL: Duration = Duration::from_secs(120);
+const GEMINI_NUDGE_STALE_SECS: i64 = 120;
+const GEMINI_FLYOUT_NUDGE_STALE_SECS: i64 = 30;
+const GEMINI_NUDGE_UNRESPONSIVE_LIMIT: u8 = 3;
 
 const HISTORY_SAVE_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const BACKGROUND_PREFETCH_INTERVAL: Duration = Duration::from_secs(15 * 60);
@@ -198,6 +203,98 @@ impl RefreshOutcome {
 
 struct UpdateOutcome {
     result: Result<Option<updater::StagedUpdate>, updater::UpdateError>,
+}
+
+struct GeminiHostStartOutcome {
+    generation: u64,
+    notify_on_error: bool,
+    result: Result<crate::gemini::host::HostedAgy, crate::gemini::HostError>,
+}
+
+fn should_run_gemini_host(provider: ProviderKind, gemini_host_enabled: bool) -> bool {
+    provider == ProviderKind::Gemini && gemini_host_enabled
+}
+
+#[derive(Debug, Default)]
+struct GeminiNudgeTracker {
+    last_nudge_at: Option<Instant>,
+    pending_baseline_updated_at: Option<i64>,
+    consecutive_unresponsive: u8,
+    unresponsive_warned: bool,
+}
+
+impl GeminiNudgeTracker {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn observe_updated_at(&mut self, updated_at: Option<i64>) {
+        if let (Some(baseline), Some(current)) = (self.pending_baseline_updated_at, updated_at)
+            && current > baseline
+        {
+            self.pending_baseline_updated_at = None;
+            self.consecutive_unresponsive = 0;
+            self.unresponsive_warned = false;
+        }
+    }
+
+    fn should_periodic_nudge(
+        &self,
+        now_ts: i64,
+        now_inst: Instant,
+        updated_at: Option<i64>,
+    ) -> bool {
+        let data_stale = updated_at.is_none_or(|ts| {
+            ts > now_ts.saturating_add(crate::gemini::MAX_FUTURE_CLOCK_SKEW_SECS)
+                || now_ts.saturating_sub(ts) > GEMINI_NUDGE_STALE_SECS
+        });
+        if !data_stale {
+            return false;
+        }
+        self.last_nudge_at
+            .is_none_or(|last| now_inst.saturating_duration_since(last) >= GEMINI_NUDGE_INTERVAL)
+    }
+
+    fn should_flyout_nudge(&self, now_ts: i64, updated_at: Option<i64>) -> bool {
+        updated_at.is_none_or(|ts| {
+            ts > now_ts.saturating_add(crate::gemini::MAX_FUTURE_CLOCK_SKEW_SECS)
+                || now_ts.saturating_sub(ts) > GEMINI_FLYOUT_NUDGE_STALE_SECS
+        })
+    }
+
+    fn record_nudge_sent(&mut self, now_inst: Instant, baseline_updated_at: Option<i64>) -> bool {
+        let mut newly_unresponsive = false;
+        if self.pending_baseline_updated_at.is_some() {
+            self.consecutive_unresponsive = self.consecutive_unresponsive.saturating_add(1);
+            if self.consecutive_unresponsive >= GEMINI_NUDGE_UNRESPONSIVE_LIMIT
+                && !self.unresponsive_warned
+            {
+                self.unresponsive_warned = true;
+                newly_unresponsive = true;
+            }
+        }
+        self.last_nudge_at = Some(now_inst);
+        self.pending_baseline_updated_at = Some(baseline_updated_at.unwrap_or(0));
+        newly_unresponsive
+    }
+
+    fn record_fast_sync_expired(&mut self, current_updated_at: Option<i64>) -> bool {
+        self.observe_updated_at(current_updated_at);
+        if self.pending_baseline_updated_at.take().is_some() {
+            self.consecutive_unresponsive = self.consecutive_unresponsive.saturating_add(1);
+            if self.consecutive_unresponsive >= GEMINI_NUDGE_UNRESPONSIVE_LIMIT
+                && !self.unresponsive_warned
+            {
+                self.unresponsive_warned = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_unresponsive(&self) -> bool {
+        self.consecutive_unresponsive >= GEMINI_NUDGE_UNRESPONSIVE_LIMIT
+    }
 }
 
 struct ProviderSlot {
@@ -331,7 +428,12 @@ struct AppState {
     theme: ui::Theme,
     client: AppServerClient,
     fallback: std::sync::Arc<std::sync::Mutex<crate::refresh::FallbackState>>,
-    gemini_host: crate::gemini::GeminiHost,
+    gemini_host: Option<crate::gemini::GeminiHost>,
+    gemini_host_starting: bool,
+    gemini_host_start_gen: u64,
+    gemini_host_results: Receiver<GeminiHostStartOutcome>,
+    gemini_host_results_tx: SyncSender<GeminiHostStartOutcome>,
+    gemini_nudge: GeminiNudgeTracker,
     gemini_last_file_stamp: Option<(Option<std::time::SystemTime>, u64)>,
     gemini_fast_sync_until: Option<Instant>,
     providers: [ProviderSlot; 2],
@@ -437,23 +539,20 @@ pub fn run() -> Result<(), AppError> {
     let (refresh_results_tx, refresh_results) = sync_channel(8);
     let (update_results_tx, update_results) = sync_channel(1);
     let (reset_results_tx, reset_results) = sync_channel(1);
+    let (gemini_host_results_tx, gemini_host_results) = sync_channel(4);
     let reset_record = store.load_reset_attempt();
     let reset_panel = crate::reset::ResetPanel {
         storage_blocked: reset_record.is_err(),
         pending: reset_record.ok().flatten(),
         ..Default::default()
     };
-    let gemini_host_config = crate::gemini::AgyHostConfig::from_paths(
+    let gemini_host = crate::gemini::AgyHostConfig::from_paths(
         store.gemini_workspace_dir(),
         store.gemini_settings_path(),
         store.gemini_quota_path(),
     )
-    .unwrap_or_else(|_| crate::gemini::AgyHostConfig {
-        workspace_dir: store.gemini_workspace_dir(),
-        settings_path: store.gemini_settings_path(),
-        quota_path: store.gemini_quota_path(),
-        bridge_exe: PathBuf::from("codex-status.exe"),
-    });
+    .ok()
+    .map(crate::gemini::GeminiHost::new);
     let state = Box::new(AppState {
         reset_panel,
         reset_results,
@@ -473,7 +572,12 @@ pub fn run() -> Result<(), AppError> {
         theme,
         client: AppServerClient::new(),
         fallback: Default::default(),
-        gemini_host: crate::gemini::GeminiHost::new(gemini_host_config),
+        gemini_host,
+        gemini_host_starting: false,
+        gemini_host_start_gen: 0,
+        gemini_host_results,
+        gemini_host_results_tx,
+        gemini_nudge: GeminiNudgeTracker::default(),
         gemini_last_file_stamp: None,
         gemini_fast_sync_until: None,
         providers: Default::default(),
@@ -518,8 +622,8 @@ pub fn run() -> Result<(), AppError> {
         let state = &mut *raw;
         state.reset_refresh_timer(state.settings.refresh_minutes.saturating_mul(60_000));
         let _ = SetTimer(Some(hwnd), TIMER_CARD, 30_000, None);
-        if state.settings.gemini_host_enabled {
-            state.ensure_gemini_host_started();
+        if should_run_gemini_host(state.settings.provider, state.settings.gemini_host_enabled) {
+            state.request_start_gemini_host(false);
         }
         if background {
             let _ = SetTimer(Some(hwnd), TIMER_STARTUP, 1_500, None);
@@ -731,11 +835,7 @@ unsafe extern "system" fn main_window_proc(
                     let _ = InvalidateRect(Some(state.flyout), None, true);
                     return LRESULT(0);
                 }
-                WM_REFRESH_COMPLETE => {
-                    state.finish_ready_background_work();
-                    return LRESULT(0);
-                }
-                WM_UPDATE_COMPLETE => {
+                WM_REFRESH_COMPLETE | WM_UPDATE_COMPLETE | WM_GEMINI_HOST_STARTED => {
                     state.finish_ready_background_work();
                     return LRESULT(0);
                 }
@@ -758,7 +858,10 @@ unsafe extern "system" fn main_window_proc(
                         }
                         TIMER_CARD => {
                             state.refresh_time_sensitive_state();
-                            state.poll_gemini_local_file(false);
+                            if state.settings.provider == ProviderKind::Gemini {
+                                state.poll_gemini_local_file(false);
+                                state.maybe_periodic_nudge_gemini();
+                            }
                             if IsWindowVisible(state.flyout).as_bool() {
                                 let _ = InvalidateRect(Some(state.flyout), None, false);
                             }
@@ -1180,8 +1283,7 @@ impl AppState {
     fn prefetch_other_provider(&mut self, force: bool) {
         let other = self.settings.provider.other();
         if other == ProviderKind::Gemini {
-            // Gemini reads a local statusLine quota file synchronously with zero network/subprocess overhead.
-            self.refresh_gemini_local(false);
+            // Built-in agy only runs in Gemini mode; skip Gemini reads while in Codex mode.
             return;
         }
         let now = Instant::now();
@@ -1199,7 +1301,9 @@ impl AppState {
     }
 
     fn spawn_refresh_worker(&self, provider: ProviderKind) -> std::io::Result<()> {
-        debug_assert_eq!(provider, ProviderKind::Codex);
+        if provider != ProviderKind::Codex {
+            return Ok(());
+        }
         let hwnd_value = self.hwnd.0 as isize;
         let client = self.client.clone();
         let fallback = self.fallback.clone();
@@ -1242,15 +1346,118 @@ impl AppState {
     }
 
     pub(super) fn gemini_host_running(&mut self) -> bool {
-        self.gemini_host.is_running()
+        self.gemini_host.as_mut().is_some_and(crate::gemini::GeminiHost::is_running)
     }
 
-    fn ensure_gemini_host_started(&mut self) {
-        if self.gemini_host.is_running() {
+    pub(super) fn gemini_host_starting(&self) -> bool {
+        self.gemini_host_starting
+    }
+
+    fn gemini_quota_path(&self) -> PathBuf {
+        self.gemini_host
+            .as_ref()
+            .map(|h| h.quota_path().to_path_buf())
+            .unwrap_or_else(|| self.store.gemini_quota_path())
+    }
+
+    pub(super) fn request_start_gemini_host(&mut self, notify_on_error: bool) {
+        if !should_run_gemini_host(self.settings.provider, self.settings.gemini_host_enabled) {
             return;
         }
-        if self.gemini_host.start().is_ok() {
-            self.start_gemini_fast_sync();
+        if self.gemini_host_running() || self.gemini_host_starting {
+            return;
+        }
+        let Some(config) = self.gemini_host.as_ref().map(|h| h.config().clone()) else {
+            return;
+        };
+        self.gemini_host_starting = true;
+        self.gemini_host_start_gen = self.gemini_host_start_gen.wrapping_add(1);
+        let generation = self.gemini_host_start_gen;
+        let hwnd_value = self.hwnd.0 as isize;
+        let tx = self.gemini_host_results_tx.clone();
+        let spawn_result = thread::Builder::new()
+            .name("codex-status-agy-start".to_owned())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let result = crate::gemini::host::spawn_hosted_agy_from_config(&config);
+                let outcome = GeminiHostStartOutcome { generation, notify_on_error, result };
+                if tx.send(outcome).is_ok() {
+                    let hwnd = HWND(hwnd_value as *mut std::ffi::c_void);
+                    unsafe {
+                        let _ =
+                            PostMessageW(Some(hwnd), WM_GEMINI_HOST_STARTED, WPARAM(0), LPARAM(0));
+                    }
+                }
+            });
+        if let Err(error) = spawn_result {
+            self.gemini_host_starting = false;
+            if notify_on_error {
+                self.show_balloon(
+                    self.locale.text("Built-in agy failed to start", "内置 agy 启动失败"),
+                    &friendly_error(&error.to_string(), self.locale),
+                );
+            }
+        }
+    }
+
+    pub(super) fn stop_gemini_host_async(&mut self) {
+        self.gemini_host_starting = false;
+        self.gemini_host_start_gen = self.gemini_host_start_gen.wrapping_add(1);
+        self.stop_gemini_fast_sync();
+        self.gemini_nudge.reset();
+        if let Some(session) = self.gemini_host.as_mut().and_then(|h| h.take_session()) {
+            let _ = thread::Builder::new()
+                .name("codex-status-agy-stop".to_owned())
+                .stack_size(128 * 1024)
+                .spawn(move || drop(session));
+        }
+    }
+
+    fn finish_gemini_host_start(&mut self, outcome: GeminiHostStartOutcome) {
+        if outcome.generation != self.gemini_host_start_gen {
+            if let Ok(session) = outcome.result {
+                let _ = thread::Builder::new()
+                    .name("codex-status-agy-stop".to_owned())
+                    .stack_size(128 * 1024)
+                    .spawn(move || drop(session));
+            }
+            return;
+        }
+        self.gemini_host_starting = false;
+        match outcome.result {
+            Ok(session) => {
+                if !should_run_gemini_host(
+                    self.settings.provider,
+                    self.settings.gemini_host_enabled,
+                ) {
+                    let _ = thread::Builder::new()
+                        .name("codex-status-agy-stop".to_owned())
+                        .stack_size(128 * 1024)
+                        .spawn(move || drop(session));
+                    return;
+                }
+                if let Some(ref mut host) = self.gemini_host {
+                    if let Some(old) = host.install_session(session) {
+                        let _ = thread::Builder::new()
+                            .name("codex-status-agy-stop".to_owned())
+                            .stack_size(128 * 1024)
+                            .spawn(move || drop(old));
+                    }
+                    self.gemini_nudge.reset();
+                    self.start_gemini_fast_sync();
+                }
+            }
+            Err(error) => {
+                if outcome.notify_on_error {
+                    self.show_balloon(
+                        self.locale.text("Built-in agy failed to start", "内置 agy 启动失败"),
+                        &friendly_error(&error.to_string(), self.locale),
+                    );
+                }
+            }
+        }
+        if self.settings.provider == ProviderKind::Gemini {
+            self.refresh_gemini_local(false);
         }
     }
 
@@ -1271,15 +1478,91 @@ impl AppState {
     }
 
     fn current_gemini_file_stamp(&self) -> Option<(Option<std::time::SystemTime>, u64)> {
-        let meta = std::fs::metadata(self.gemini_host.quota_path()).ok()?;
+        let meta = std::fs::metadata(self.gemini_quota_path()).ok()?;
         Some((meta.modified().ok(), meta.len()))
+    }
+
+    fn current_gemini_updated_at(&self) -> Option<i64> {
+        let path = self.gemini_quota_path();
+        if let Some(ts) = crate::gemini::read_quota_updated_at(&path) {
+            return Some(ts);
+        }
+        let modified = std::fs::metadata(&path).ok()?.modified().ok()?;
+        modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_secs()).ok())
+    }
+
+    fn nudge_gemini_statusline(&mut self) {
+        if self.settings.provider != ProviderKind::Gemini || !self.gemini_host_running() {
+            return;
+        }
+        let baseline = self.current_gemini_updated_at();
+        self.gemini_nudge.observe_updated_at(baseline);
+        let nudge_ok =
+            self.gemini_host.as_mut().is_some_and(|host| host.nudge_statusline().is_ok());
+        if nudge_ok {
+            let newly_unresponsive = self.gemini_nudge.record_nudge_sent(Instant::now(), baseline);
+            self.start_gemini_fast_sync();
+            if newly_unresponsive {
+                self.notify_gemini_statusline_unresponsive();
+            }
+        }
+    }
+
+    fn maybe_periodic_nudge_gemini(&mut self) {
+        if self.settings.provider != ProviderKind::Gemini || !self.gemini_host_running() {
+            return;
+        }
+        let updated_at = self.current_gemini_updated_at();
+        self.gemini_nudge.observe_updated_at(updated_at);
+        if self.gemini_nudge.should_periodic_nudge(
+            Utc::now().timestamp(),
+            Instant::now(),
+            updated_at,
+        ) {
+            self.nudge_gemini_statusline();
+        }
+    }
+
+    pub(super) fn maybe_nudge_gemini_on_flyout_open(&mut self) {
+        if self.settings.provider != ProviderKind::Gemini || !self.gemini_host_running() {
+            return;
+        }
+        let updated_at = self.current_gemini_updated_at();
+        self.gemini_nudge.observe_updated_at(updated_at);
+        if self.gemini_nudge.should_flyout_nudge(Utc::now().timestamp(), updated_at) {
+            self.nudge_gemini_statusline();
+        }
+    }
+
+    fn notify_gemini_statusline_unresponsive(&self) {
+        self.show_balloon(
+            self.locale.text("Built-in agy statusLine unresponsive", "内置 agy statusLine 无响应"),
+            self.locale.text(
+                "Built-in agy did not refresh quota after 3 attempts. Restart it from the tray menu if needed.",
+                "内置 agy 连续 3 次未更新额度，如需恢复请在托盘菜单中手动重启。",
+            ),
+        );
     }
 
     fn poll_gemini_fast_sync(&mut self) {
         let expired = self.gemini_fast_sync_until.is_none_or(|until| Instant::now() >= until);
+        let prev_updated_at = self.current_gemini_updated_at();
+        self.gemini_nudge.observe_updated_at(prev_updated_at);
         self.poll_gemini_local_file(true);
-        let ready = self.slot(ProviderKind::Gemini).display.refresh_state == RefreshState::Live;
+        let updated_after = self.current_gemini_updated_at();
+        self.gemini_nudge.observe_updated_at(updated_after);
+        let ready = self.slot(ProviderKind::Gemini).display.refresh_state == RefreshState::Live
+            && self.gemini_nudge.pending_baseline_updated_at.is_none();
         if ready || expired {
+            if expired && !ready {
+                let newly_unresponsive = self.gemini_nudge.record_fast_sync_expired(updated_after);
+                if newly_unresponsive {
+                    self.notify_gemini_statusline_unresponsive();
+                }
+            }
             self.stop_gemini_fast_sync();
         }
     }
@@ -1296,33 +1579,56 @@ impl AppState {
     }
 
     pub(super) fn refresh_gemini_local(&mut self, force: bool) {
-        if force && self.settings.gemini_host_enabled && !self.gemini_host.is_running() {
-            self.ensure_gemini_host_started();
+        if force && self.settings.provider == ProviderKind::Gemini {
+            if self.gemini_host_running() {
+                self.nudge_gemini_statusline();
+            } else if self.settings.gemini_host_enabled {
+                self.request_start_gemini_host(false);
+            }
         }
-        let status = self.gemini_host.status();
+        let status = match self.gemini_host.as_mut() {
+            Some(host) => host.status(),
+            None => crate::gemini::GeminiHostStatus::Stopped,
+        };
         self.gemini_last_file_stamp = self.current_gemini_file_stamp();
-        let result = crate::gemini::fetch(self.gemini_host.quota_path(), status);
+        let updated_at = self.current_gemini_updated_at();
+        self.gemini_nudge.observe_updated_at(updated_at);
+        let quota_path = self.gemini_quota_path();
+        let mut result = crate::gemini::fetch(&quota_path, status);
+        if result.is_err() && self.gemini_host_starting {
+            result = Err(AppServerFailure {
+                error: crate::app_server::AppServerError::Rpc {
+                    method: "gemini/local",
+                    message: "Waiting for built-in agy initial sync".to_owned(),
+                },
+                account_key: None,
+                token_usage: None,
+            });
+        } else if result.is_err()
+            && self.gemini_nudge.is_unresponsive()
+            && self.gemini_host_running()
+        {
+            result = Err(AppServerFailure {
+                error: crate::app_server::AppServerError::Rpc {
+                    method: "gemini/local",
+                    message: "Built-in agy statusLine is unresponsive; restart built-in agy from the tray menu".to_owned(),
+                },
+                account_key: None,
+                token_usage: None,
+            });
+        }
         self.finish_refresh(RefreshOutcome::from_fetch(ProviderKind::Gemini, result));
     }
 
     pub(super) fn toggle_gemini_host(&mut self) {
-        if self.gemini_host.is_running() {
+        if self.gemini_host_running() || self.gemini_host_starting {
             self.settings.gemini_host_enabled = false;
             self.persist_settings();
-            self.gemini_host.stop();
-            self.stop_gemini_fast_sync();
+            self.stop_gemini_host_async();
         } else {
             self.settings.gemini_host_enabled = true;
             self.persist_settings();
-            match self.gemini_host.start() {
-                Ok(()) => self.start_gemini_fast_sync(),
-                Err(error) => {
-                    self.show_balloon(
-                        self.locale.text("Built-in agy failed to start", "内置 agy 启动失败"),
-                        &friendly_error(&error.to_string(), self.locale),
-                    );
-                }
-            }
+            self.request_start_gemini_host(true);
         }
         self.refresh_gemini_local(false);
     }
@@ -1330,15 +1636,8 @@ impl AppState {
     pub(super) fn restart_gemini_host(&mut self) {
         self.settings.gemini_host_enabled = true;
         self.persist_settings();
-        match self.gemini_host.restart() {
-            Ok(()) => self.start_gemini_fast_sync(),
-            Err(error) => {
-                self.show_balloon(
-                    self.locale.text("Built-in agy failed to restart", "内置 agy 重启失败"),
-                    &friendly_error(&error.to_string(), self.locale),
-                );
-            }
-        }
+        self.stop_gemini_host_async();
+        self.request_start_gemini_host(true);
         self.refresh_gemini_local(false);
     }
 
@@ -1423,7 +1722,10 @@ impl AppState {
             }
         }
         if !is_active {
-            if outcome.complete && self.slot(outcome.provider).refresh_pending {
+            if outcome.complete
+                && outcome.provider == ProviderKind::Codex
+                && self.slot(outcome.provider).refresh_pending
+            {
                 {
                     let slot = self.slot_mut(outcome.provider);
                     slot.refresh_pending = false;
@@ -1477,6 +1779,9 @@ impl AppState {
 
     fn finish_ready_background_work(&mut self) {
         self.finish_reset_if_ready();
+        while let Ok(outcome) = self.gemini_host_results.try_recv() {
+            self.finish_gemini_host_start(outcome);
+        }
         while let Ok(outcome) = self.refresh_results.try_recv() {
             self.finish_refresh(outcome);
         }
@@ -1520,6 +1825,9 @@ impl AppState {
         let now = Utc::now().timestamp();
         self.refresh_time_sensitive_state();
         if self.settings.provider == ProviderKind::Gemini {
+            if self.gemini_host_running() {
+                self.nudge_gemini_statusline();
+            }
             self.refresh_gemini_local(false);
             return;
         }
@@ -1642,7 +1950,11 @@ impl AppState {
     }
 
     fn cleanup_window_resources(&mut self) {
-        self.gemini_host.stop();
+        self.gemini_host_starting = false;
+        self.gemini_host_start_gen = self.gemini_host_start_gen.wrapping_add(1);
+        if let Some(ref mut host) = self.gemini_host {
+            host.stop();
+        }
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_REFRESH);
             let _ = KillTimer(Some(self.hwnd), TIMER_STARTUP);
@@ -1679,6 +1991,14 @@ fn friendly_error(error: &str, locale: ui::Locale) -> String {
     if lower.contains("waiting for built-in agy initial sync") {
         return locale
             .text("Waiting for built-in agy initial sync...", "正在等待内置 agy 首次同步...")
+            .to_owned();
+    }
+    if lower.contains("statusline is unresponsive") {
+        return locale
+            .text(
+                "Built-in agy statusLine is unresponsive; restart it from the tray menu",
+                "内置 agy statusLine 无响应，请在托盘菜单中重启",
+            )
             .to_owned();
     }
     if lower.contains("built-in agy quota data is stale") {
@@ -1899,5 +2219,70 @@ mod tests {
         fresh.snapshot.as_mut().unwrap().fetched_at = 1_000;
         assert!(!should_refresh_after_resume(&fresh, 1_200, 5));
         assert!(should_refresh_after_resume(&fresh, 1_300, 5));
+    }
+
+    #[test]
+    fn gemini_host_only_runs_in_gemini_mode_when_enabled() {
+        assert!(!should_run_gemini_host(ProviderKind::Codex, true));
+        assert!(!should_run_gemini_host(ProviderKind::Codex, false));
+        assert!(!should_run_gemini_host(ProviderKind::Gemini, false));
+        assert!(should_run_gemini_host(ProviderKind::Gemini, true));
+    }
+
+    #[test]
+    fn gemini_nudge_tracker_throttles_and_warns_after_three_unresponsive_attempts() {
+        let start = Instant::now();
+        let mut tracker = GeminiNudgeTracker::default();
+
+        // Fresh data (<= 120s) should not trigger periodic nudge; > 30s triggers flyout nudge.
+        assert!(!tracker.should_periodic_nudge(1_120, start, Some(1_000)));
+        assert!(tracker.should_periodic_nudge(1_121, start, Some(1_000)));
+        assert!(!tracker.should_flyout_nudge(1_030, Some(1_000)));
+        assert!(tracker.should_flyout_nudge(1_031, Some(1_000)));
+
+        // Attempt 1 -> fast sync expires without progress -> count = 1 (no warning yet).
+        assert!(!tracker.record_nudge_sent(start, Some(1_000)));
+        assert!(!tracker.should_periodic_nudge(
+            1_200,
+            start + Duration::from_secs(60),
+            Some(1_000)
+        ));
+        assert!(!tracker.record_fast_sync_expired(Some(1_000)));
+        assert!(!tracker.is_unresponsive());
+
+        // Attempt 2 -> expires without progress -> count = 2 (no warning yet).
+        let t2 = start + Duration::from_secs(120);
+        assert!(tracker.should_periodic_nudge(1_240, t2, Some(1_000)));
+        assert!(!tracker.record_nudge_sent(t2, Some(1_000)));
+        assert!(!tracker.record_fast_sync_expired(Some(1_000)));
+        assert!(!tracker.is_unresponsive());
+
+        // Attempt 3 -> expires without progress -> count = 3 -> warns once.
+        let t3 = start + Duration::from_secs(240);
+        assert!(!tracker.record_nudge_sent(t3, Some(1_000)));
+        assert!(tracker.record_fast_sync_expired(Some(1_000)));
+        assert!(tracker.is_unresponsive());
+
+        // Attempt 4 -> does not re-warn while still unresponsive.
+        let t4 = start + Duration::from_secs(360);
+        assert!(!tracker.record_nudge_sent(t4, Some(1_000)));
+        assert!(!tracker.record_fast_sync_expired(Some(1_000)));
+
+        // Recovery once updated_at advances past baseline.
+        let t5 = start + Duration::from_secs(480);
+        assert!(!tracker.record_nudge_sent(t5, Some(1_000)));
+        tracker.observe_updated_at(Some(1_481));
+        assert!(!tracker.is_unresponsive());
+    }
+
+    #[test]
+    fn friendly_error_maps_unresponsive_statusline() {
+        assert_eq!(
+            friendly_error(
+                "Built-in agy statusLine is unresponsive; restart built-in agy from the tray menu",
+                ui::Locale::Chinese
+            ),
+            "内置 agy statusLine 无响应，请在托盘菜单中重启"
+        );
     }
 }
