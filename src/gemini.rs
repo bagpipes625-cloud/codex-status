@@ -978,8 +978,15 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(250));
         }
-        // Allow the trailing Esc to dismiss the panel cleanly before stopping.
-        std::thread::sleep(Duration::from_secs(3));
+        // Wait for the randomized 3–8 s panel dwell + trailing Esc to finish cleanly.
+        let close_deadline = Instant::now() + Duration::from_secs(10);
+        while host.is_usage_refresh_in_flight() && Instant::now() < close_deadline {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        assert!(
+            !host.is_usage_refresh_in_flight(),
+            "in-flight /usage + Esc sequence should complete before host stop"
+        );
         let raw_after = fs::read_to_string(&config.quota_path).ok();
         let captured = host.captured_output_lossy();
         host.stop();

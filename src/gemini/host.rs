@@ -16,10 +16,10 @@ use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{
     CloseHandle, E_HANDLE, GlobalFree, HANDLE, HGLOBAL, WAIT_OBJECT_0,
 };
@@ -50,10 +50,64 @@ const PTY_ROWS: i16 = 30;
 const GRACEFUL_STOP_FIRST_WAIT_MS: u32 = 150;
 const GRACEFUL_STOP_SECOND_WAIT_MS: u32 = 650;
 const PROCESS_STOP_WAIT_MS: u32 = 2_000;
-const USAGE_CLEAR_SETTLE_MS: u64 = 100;
-const USAGE_COMMAND_SETTLE_MS: u64 = 150;
-const USAGE_PANEL_CLOSE_DELAY_MS: u64 = 2_500;
+const USAGE_CLEAR_SETTLE_MIN_MS: u64 = 80;
+const USAGE_CLEAR_SETTLE_MAX_MS: u64 = 160;
+const USAGE_CHAR_DELAY_MIN_MS: u64 = 50;
+const USAGE_CHAR_DELAY_MAX_MS: u64 = 150;
+const USAGE_ENTER_DELAY_MIN_MS: u64 = 100;
+const USAGE_ENTER_DELAY_MAX_MS: u64 = 300;
+const USAGE_PANEL_CLOSE_MIN_MS: u64 = 3_000;
+const USAGE_PANEL_CLOSE_MAX_MS: u64 = 8_000;
 const USAGE_SLEEP_SLICE_MS: u64 = 100;
+
+static KEYSTROKE_RNG_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UsageKeystrokeTiming {
+    clear_settle_ms: u64,
+    char_delays_ms: [u64; 5],
+    enter_delay_ms: u64,
+    panel_close_delay_ms: u64,
+}
+
+impl UsageKeystrokeTiming {
+    fn random() -> Self {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let count = KEYSTROKE_RNG_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = u64::from(std::process::id());
+        let addr = (&raw const count) as usize as u64;
+        let seed = (nanos as u64)
+            ^ ((nanos >> 64) as u64).rotate_left(19)
+            ^ pid.rotate_left(29)
+            ^ addr.rotate_left(11)
+            ^ count.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        Self::from_seed(seed)
+    }
+
+    fn from_seed(seed: u64) -> Self {
+        let mut state = if seed == 0 { 0xD1B5_4A32_D192_ED03 } else { seed };
+        let mut next_range = |min: u64, max: u64| -> u64 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            if state == 0 {
+                state = 0xD1B5_4A32_D192_ED03;
+            }
+            min + (state % (max - min + 1))
+        };
+        let clear_settle_ms = next_range(USAGE_CLEAR_SETTLE_MIN_MS, USAGE_CLEAR_SETTLE_MAX_MS);
+        let char_delays_ms = [
+            next_range(USAGE_CHAR_DELAY_MIN_MS, USAGE_CHAR_DELAY_MAX_MS),
+            next_range(USAGE_CHAR_DELAY_MIN_MS, USAGE_CHAR_DELAY_MAX_MS),
+            next_range(USAGE_CHAR_DELAY_MIN_MS, USAGE_CHAR_DELAY_MAX_MS),
+            next_range(USAGE_CHAR_DELAY_MIN_MS, USAGE_CHAR_DELAY_MAX_MS),
+            next_range(USAGE_CHAR_DELAY_MIN_MS, USAGE_CHAR_DELAY_MAX_MS),
+        ];
+        let enter_delay_ms = next_range(USAGE_ENTER_DELAY_MIN_MS, USAGE_ENTER_DELAY_MAX_MS);
+        let panel_close_delay_ms = next_range(USAGE_PANEL_CLOSE_MIN_MS, USAGE_PANEL_CLOSE_MAX_MS);
+        Self { clear_settle_ms, char_delays_ms, enter_delay_ms, panel_close_delay_ms }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct AgyHostConfig {
@@ -258,6 +312,7 @@ impl HostedAgy {
         let input = Arc::clone(&self.pty_input_write);
         let cancel = Arc::clone(&self.cancel);
         let in_flight = Arc::clone(&self.usage_refresh_in_flight);
+        let timing = UsageKeystrokeTiming::random();
         let spawned = thread::Builder::new()
             .name("codex-status-agy-usage".to_owned())
             .stack_size(128 * 1024)
@@ -267,22 +322,31 @@ impl HostedAgy {
                 if !write_pty_bytes(&input, &cancel, b"\x1b\x15") {
                     return;
                 }
-                if !sleep_interruptible(USAGE_CLEAR_SETTLE_MS, &cancel) {
+                if !sleep_interruptible(timing.clear_settle_ms, &cancel) {
                     return;
                 }
-                // 2. Type built-in slash command `/usage` and wait briefly before confirming.
-                if !write_pty_bytes(&input, &cancel, b"/usage") {
-                    return;
+                // 2. Type `/usage` character-by-character with randomized 50–150 ms gaps to
+                //    avoid TUI slash-completion races, then wait 100–300 ms before Enter.
+                let cmd = b"/usage";
+                for (idx, byte) in cmd.iter().enumerate() {
+                    if !write_pty_bytes(&input, &cancel, std::slice::from_ref(byte)) {
+                        return;
+                    }
+                    if let Some(&delay_ms) = timing.char_delays_ms.get(idx)
+                        && !sleep_interruptible(delay_ms, &cancel)
+                    {
+                        return;
+                    }
                 }
-                if !sleep_interruptible(USAGE_COMMAND_SETTLE_MS, &cancel) {
+                if !sleep_interruptible(timing.enter_delay_ms, &cancel) {
                     return;
                 }
                 if !write_pty_bytes(&input, &cancel, b"\r") {
                     return;
                 }
-                // 3. Allow Models & Quota panel to refresh quota and invoke statusLine,
-                //    then press Esc to return to a clean idle prompt.
-                if !sleep_interruptible(USAGE_PANEL_CLOSE_DELAY_MS, &cancel) {
+                // 3. Allow Models & Quota panel to refresh quota and invoke statusLine with a
+                //    natural randomized 3–8 s dwell, then press Esc to return to idle.
+                if !sleep_interruptible(timing.panel_close_delay_ms, &cancel) {
                     return;
                 }
                 let _ = write_pty_bytes(&input, &cancel, b"\x1b");
@@ -383,6 +447,11 @@ impl GeminiHost {
 
     pub fn pid(&mut self) -> Option<u32> {
         if self.is_running() { self.session.as_ref().map(|s| s.pid) } else { None }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_usage_refresh_in_flight(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.usage_refresh_in_flight.load(Ordering::Acquire))
     }
 
     #[cfg(test)]
@@ -1164,5 +1233,32 @@ mod tests {
         assert!(!hosted.is_alive());
         assert!(hosted.trigger_usage_refresh().is_err());
         hosted.shutdown();
+    }
+
+    #[test]
+    fn usage_keystroke_timing_stays_within_humanized_bounds_and_varies() {
+        let mut close_delays = HashSet::new();
+        let mut enter_delays = HashSet::new();
+        for seed in 1_u64..=32 {
+            let t = UsageKeystrokeTiming::from_seed(seed);
+            assert!(
+                (USAGE_CLEAR_SETTLE_MIN_MS..=USAGE_CLEAR_SETTLE_MAX_MS)
+                    .contains(&t.clear_settle_ms)
+            );
+            for d in t.char_delays_ms {
+                assert!((USAGE_CHAR_DELAY_MIN_MS..=USAGE_CHAR_DELAY_MAX_MS).contains(&d));
+            }
+            assert!(
+                (USAGE_ENTER_DELAY_MIN_MS..=USAGE_ENTER_DELAY_MAX_MS).contains(&t.enter_delay_ms)
+            );
+            assert!(
+                (USAGE_PANEL_CLOSE_MIN_MS..=USAGE_PANEL_CLOSE_MAX_MS)
+                    .contains(&t.panel_close_delay_ms)
+            );
+            close_delays.insert(t.panel_close_delay_ms);
+            enter_delays.insert(t.enter_delay_ms);
+        }
+        assert!(close_delays.len() > 1, "panel close delay should vary across seeds");
+        assert!(enter_delays.len() > 1, "enter delay should vary across seeds");
     }
 }
