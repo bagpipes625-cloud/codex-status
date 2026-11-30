@@ -775,7 +775,7 @@ fn draw_frame(
             formats,
             brushes,
             input,
-            190.0,
+            182.0,
             width - (REFRESH_BUTTON_RIGHT + REFRESH_BUTTON_RADIUS * 2 + REFRESH_BUTTON_GAP) as f32,
         )?;
         let (refresh_x, refresh_y) = refresh_button_center(dimensions.width);
@@ -822,7 +822,7 @@ fn draw_frame(
         formats,
         brushes,
         input,
-        190.0,
+        182.0,
         width - (REFRESH_BUTTON_RIGHT + REFRESH_BUTTON_RADIUS * 2 + REFRESH_BUTTON_GAP) as f32,
     )?;
     let (refresh_x, refresh_y) = refresh_button_center(dimensions.width);

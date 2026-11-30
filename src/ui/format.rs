@@ -109,22 +109,54 @@ pub(super) struct HeaderStatusDisplay {
     pub secondary: Option<String>,
 }
 
-fn format_local_hhmm(timestamp: i64) -> Option<String> {
-    DateTime::from_timestamp(timestamp, 0)
-        .map(|time| time.with_timezone(&Local).format("%H:%M").to_string())
+pub(super) fn format_relative_age(updated_at: i64, now: i64, locale: Locale) -> String {
+    let elapsed = now.saturating_sub(updated_at).max(0);
+    if elapsed < 60 {
+        locale.text("just now", "刚刚").to_owned()
+    } else if elapsed < 3_600 {
+        let minutes = elapsed / 60;
+        match locale {
+            Locale::Chinese => format!("{minutes}分钟前"),
+            Locale::English => format!("{minutes}m ago"),
+        }
+    } else if elapsed < 86_400 {
+        let hours = elapsed / 3_600;
+        match locale {
+            Locale::Chinese => format!("{hours}小时前"),
+            Locale::English => format!("{hours}h ago"),
+        }
+    } else {
+        let days = elapsed / 86_400;
+        match locale {
+            Locale::Chinese => format!("{days}天前"),
+            Locale::English => format!("{days}d ago"),
+        }
+    }
 }
 
 pub(super) fn updated_text(state: &DisplayState, locale: Locale, refresh_feedback: bool) -> String {
+    updated_text_at(state, locale, refresh_feedback, chrono::Utc::now().timestamp())
+}
+
+fn updated_text_at(
+    state: &DisplayState,
+    locale: Locale,
+    refresh_feedback: bool,
+    now: i64,
+) -> String {
     if refresh_feedback || state.refresh_state == RefreshState::Loading {
         return locale.text("Refreshing…", "刷新中…").to_owned();
     }
-    let time = state.snapshot.as_ref().and_then(|snapshot| format_local_hhmm(snapshot.fetched_at));
+    let age = state
+        .snapshot
+        .as_ref()
+        .map(|snapshot| format_relative_age(snapshot.fetched_at, now, locale));
     let prefix = match state.refresh_state {
         RefreshState::Cached => locale.text("Cached", "缓存"),
         RefreshState::Unavailable => locale.text("Unavailable", "不可用"),
         _ => locale.text("Updated", "更新"),
     };
-    time.map_or_else(|| prefix.to_owned(), |time| format!("{prefix} {time}"))
+    age.map_or_else(|| prefix.to_owned(), |age| format!("{prefix} {age}"))
 }
 
 pub(super) fn header_status_display(
@@ -134,9 +166,27 @@ pub(super) fn header_status_display(
     refresh_feedback: bool,
     gemini_status: Option<GeminiHeaderStatus>,
 ) -> HeaderStatusDisplay {
+    header_status_display_at(
+        provider,
+        state,
+        locale,
+        refresh_feedback,
+        gemini_status,
+        chrono::Utc::now().timestamp(),
+    )
+}
+
+fn header_status_display_at(
+    provider: ProviderKind,
+    state: &DisplayState,
+    locale: Locale,
+    refresh_feedback: bool,
+    gemini_status: Option<GeminiHeaderStatus>,
+    now: i64,
+) -> HeaderStatusDisplay {
     if provider != ProviderKind::Gemini {
         return HeaderStatusDisplay {
-            primary: updated_text(state, locale, refresh_feedback),
+            primary: updated_text_at(state, locale, refresh_feedback, now),
             tone: HeaderStatusTone::Muted,
             secondary: None,
         };
@@ -145,18 +195,18 @@ pub(super) fn header_status_display(
         presence: GeminiHostPresence::Offline,
         last_updated_at: None,
     });
-    let time = state
+    let age = state
         .snapshot
         .as_ref()
         .map(|snapshot| snapshot.fetched_at)
         .or(status.last_updated_at)
-        .and_then(format_local_hhmm);
+        .map(|updated_at| format_relative_age(updated_at, now, locale));
     match status.presence {
-        GeminiHostPresence::Online => match time {
-            Some(time) => HeaderStatusDisplay {
+        GeminiHostPresence::Online => match age {
+            Some(age) => HeaderStatusDisplay {
                 primary: locale.text("Online", "在线").to_owned(),
                 tone: HeaderStatusTone::Online,
-                secondary: Some(time),
+                secondary: Some(age),
             },
             None => HeaderStatusDisplay {
                 primary: locale.text("Syncing", "同步中").to_owned(),
@@ -167,12 +217,12 @@ pub(super) fn header_status_display(
         GeminiHostPresence::Starting => HeaderStatusDisplay {
             primary: locale.text("Syncing", "同步中").to_owned(),
             tone: HeaderStatusTone::Online,
-            secondary: time,
+            secondary: age,
         },
         GeminiHostPresence::Offline => HeaderStatusDisplay {
             primary: locale.text("Offline", "离线").to_owned(),
             tone: HeaderStatusTone::Offline,
-            secondary: time,
+            secondary: age,
         },
     }
 }
@@ -711,24 +761,117 @@ mod tests {
     }
 
     #[test]
-    fn header_status_uses_red_green_presence_in_gemini_and_preserves_codex() {
-        let fetched = Local.with_ymd_and_hms(2026, 11, 30, 17, 30, 0).single().unwrap().timestamp();
+    fn format_relative_age_covers_all_boundaries_and_clock_skew() {
+        let base = 1_764_500_000_i64;
+        // Clock skew (now <= updated_at) saturates safely to 0s.
+        assert_eq!(format_relative_age(base + 120, base, Locale::Chinese), "刚刚");
+        assert_eq!(format_relative_age(base + 120, base, Locale::English), "just now");
+        assert_eq!(format_relative_age(base, base, Locale::Chinese), "刚刚");
+        assert_eq!(format_relative_age(base, base, Locale::English), "just now");
+
+        // < 60s
+        assert_eq!(format_relative_age(base, base + 59, Locale::Chinese), "刚刚");
+        assert_eq!(format_relative_age(base, base + 59, Locale::English), "just now");
+
+        // 60s .. 3600s (1 ~ 59 minutes)
+        assert_eq!(format_relative_age(base, base + 60, Locale::Chinese), "1分钟前");
+        assert_eq!(format_relative_age(base, base + 60, Locale::English), "1m ago");
+        assert_eq!(format_relative_age(base, base + 32 * 60 + 45, Locale::Chinese), "32分钟前");
+        assert_eq!(format_relative_age(base, base + 32 * 60 + 45, Locale::English), "32m ago");
+        assert_eq!(format_relative_age(base, base + 3_599, Locale::Chinese), "59分钟前");
+        assert_eq!(format_relative_age(base, base + 3_599, Locale::English), "59m ago");
+
+        // 3600s .. 86400s (1 ~ 23 hours)
+        assert_eq!(format_relative_age(base, base + 3_600, Locale::Chinese), "1小时前");
+        assert_eq!(format_relative_age(base, base + 3_600, Locale::English), "1h ago");
+        assert_eq!(
+            format_relative_age(base, base + 23 * 3_600 + 59 * 60, Locale::Chinese),
+            "23小时前"
+        );
+        assert_eq!(
+            format_relative_age(base, base + 23 * 3_600 + 59 * 60, Locale::English),
+            "23h ago"
+        );
+
+        // >= 86400s (>= 1 day)
+        assert_eq!(format_relative_age(base, base + 86_400, Locale::Chinese), "1天前");
+        assert_eq!(format_relative_age(base, base + 86_400, Locale::English), "1d ago");
+        assert_eq!(format_relative_age(base, base + 3 * 86_400 + 7_200, Locale::Chinese), "3天前");
+        assert_eq!(format_relative_age(base, base + 3 * 86_400 + 7_200, Locale::English), "3d ago");
+    }
+
+    #[test]
+    fn header_status_uses_relative_age_for_both_codex_and_gemini() {
+        let fetched = 1_764_500_000_i64;
         let mut live = display(true, true);
         live.snapshot.as_mut().unwrap().fetched_at = fetched;
 
-        // Codex keeps original muted `更新 17:30` / `刷新中…`.
-        let codex = header_status_display(ProviderKind::Codex, &live, Locale::Chinese, false, None);
-        assert_eq!(codex.primary, "更新 17:30");
-        assert_eq!(codex.tone, HeaderStatusTone::Muted);
-        assert_eq!(codex.secondary, None);
+        // Codex uses relative age in both Chinese and English while keeping muted tone and special states.
+        let codex_just_now = header_status_display_at(
+            ProviderKind::Codex,
+            &live,
+            Locale::Chinese,
+            false,
+            None,
+            fetched + 30,
+        );
+        assert_eq!(codex_just_now.primary, "更新 刚刚");
+        assert_eq!(codex_just_now.tone, HeaderStatusTone::Muted);
+        assert_eq!(codex_just_now.secondary, None);
 
-        let codex_refreshing =
-            header_status_display(ProviderKind::Codex, &live, Locale::Chinese, true, None);
+        let codex_mins_en = header_status_display_at(
+            ProviderKind::Codex,
+            &live,
+            Locale::English,
+            false,
+            None,
+            fetched + 3 * 60,
+        );
+        assert_eq!(codex_mins_en.primary, "Updated 3m ago");
+        assert_eq!(codex_mins_en.tone, HeaderStatusTone::Muted);
+        assert_eq!(codex_mins_en.secondary, None);
+
+        let codex_hours_zh = header_status_display_at(
+            ProviderKind::Codex,
+            &live,
+            Locale::Chinese,
+            false,
+            None,
+            fetched + 2 * 3_600,
+        );
+        assert_eq!(codex_hours_zh.primary, "更新 2小时前");
+
+        let codex_days_en = header_status_display_at(
+            ProviderKind::Codex,
+            &live,
+            Locale::English,
+            false,
+            None,
+            fetched + 86_400,
+        );
+        assert_eq!(codex_days_en.primary, "Updated 1d ago");
+
+        let codex_refreshing = header_status_display_at(
+            ProviderKind::Codex,
+            &live,
+            Locale::Chinese,
+            true,
+            None,
+            fetched + 30,
+        );
         assert_eq!(codex_refreshing.primary, "刷新中…");
         assert_eq!(codex_refreshing.tone, HeaderStatusTone::Muted);
 
-        // Gemini online with snapshot shows green `在线` + muted `17:30`.
-        let online_zh = header_status_display(
+        let unavailable =
+            DisplayState { snapshot: None, refresh_state: RefreshState::Unavailable, error: None };
+        assert_eq!(updated_text_at(&unavailable, Locale::Chinese, false, fetched + 60), "不可用");
+        assert_eq!(
+            updated_text_at(&unavailable, Locale::English, false, fetched + 60),
+            "Unavailable"
+        );
+
+        // Gemini online with snapshot shows green `在线` / `Online` + muted relative age.
+        let online_zh = header_status_display_at(
             ProviderKind::Gemini,
             &live,
             Locale::Chinese,
@@ -737,12 +880,13 @@ mod tests {
                 presence: GeminiHostPresence::Online,
                 last_updated_at: Some(fetched),
             }),
+            fetched + 32 * 60,
         );
         assert_eq!(online_zh.primary, "在线");
         assert_eq!(online_zh.tone, HeaderStatusTone::Online);
-        assert_eq!(online_zh.secondary.as_deref(), Some("17:30"));
+        assert_eq!(online_zh.secondary.as_deref(), Some("32分钟前"));
 
-        let online_en = header_status_display(
+        let online_en = header_status_display_at(
             ProviderKind::Gemini,
             &live,
             Locale::English,
@@ -751,14 +895,15 @@ mod tests {
                 presence: GeminiHostPresence::Online,
                 last_updated_at: Some(fetched),
             }),
+            fetched + 20,
         );
         assert_eq!(online_en.primary, "Online");
         assert_eq!(online_en.tone, HeaderStatusTone::Online);
-        assert_eq!(online_en.secondary.as_deref(), Some("17:30"));
+        assert_eq!(online_en.secondary.as_deref(), Some("just now"));
 
         // Gemini online before first snapshot shows green `同步中` / `Syncing`.
         let empty = DisplayState::loading(None);
-        let syncing = header_status_display(
+        let syncing = header_status_display_at(
             ProviderKind::Gemini,
             &empty,
             Locale::Chinese,
@@ -767,13 +912,14 @@ mod tests {
                 presence: GeminiHostPresence::Online,
                 last_updated_at: None,
             }),
+            fetched + 60,
         );
         assert_eq!(syncing.primary, "同步中");
         assert_eq!(syncing.tone, HeaderStatusTone::Online);
         assert_eq!(syncing.secondary, None);
 
-        // Gemini offline retains last updated time when available, otherwise red `离线` only.
-        let offline_with_time = header_status_display(
+        // Gemini offline retains relative age from last updated time when available, otherwise red `离线` / `Offline` only.
+        let offline_with_time = header_status_display_at(
             ProviderKind::Gemini,
             &empty,
             Locale::Chinese,
@@ -782,12 +928,13 @@ mod tests {
                 presence: GeminiHostPresence::Offline,
                 last_updated_at: Some(fetched),
             }),
+            fetched + 2 * 3_600,
         );
         assert_eq!(offline_with_time.primary, "离线");
         assert_eq!(offline_with_time.tone, HeaderStatusTone::Offline);
-        assert_eq!(offline_with_time.secondary.as_deref(), Some("17:30"));
+        assert_eq!(offline_with_time.secondary.as_deref(), Some("2小时前"));
 
-        let offline_no_time = header_status_display(
+        let offline_no_time = header_status_display_at(
             ProviderKind::Gemini,
             &empty,
             Locale::English,
@@ -796,6 +943,7 @@ mod tests {
                 presence: GeminiHostPresence::Offline,
                 last_updated_at: None,
             }),
+            fetched + 2 * 3_600,
         );
         assert_eq!(offline_no_time.primary, "Offline");
         assert_eq!(offline_no_time.tone, HeaderStatusTone::Offline);

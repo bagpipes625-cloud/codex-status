@@ -138,7 +138,7 @@ pub(super) unsafe fn draw_card(
             theme,
             view,
             (
-                scale(190, dpi),
+                scale(182, dpi),
                 width
                     - scale(
                         REFRESH_BUTTON_RIGHT + REFRESH_BUTTON_RADIUS * 2 + REFRESH_BUTTON_GAP,
