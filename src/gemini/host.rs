@@ -5,7 +5,7 @@
 //! on a lightweight background thread while receiving quota updates passively via
 //! the official `statusLine` command bridge.
 
-use crate::settings::{write_bytes_atomic, write_json_atomic};
+use crate::settings::write_json_atomic;
 use crate::winutil::wide0;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
@@ -36,9 +36,11 @@ use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::Threading::{
     CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
     EXTENDED_STARTUPINFO_PRESENT, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
-    STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, ResumeThread, STARTF_USESHOWWINDOW,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
+    WaitForSingleObject,
 };
+use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 use windows::core::{PCWSTR, PWSTR};
 use winreg::RegKey;
 use winreg::enums::HKEY_CURRENT_USER;
@@ -366,25 +368,51 @@ impl Drop for GeminiHost {
     }
 }
 
-const BRIDGE_SCRIPT_NAME: &str = "bridge.cmd";
+const LEGACY_BRIDGE_SCRIPT_NAME: &str = "bridge.cmd";
 const ENV_BRIDGE_EXE: &str = "CODEX_STATUS_BRIDGE_EXE";
 const ENV_QUOTA_PATH: &str = "CODEX_STATUS_QUOTA_PATH";
+const ENV_BRIDGE_CMD: &str = "CODEX_STATUS_BRIDGE_CMD";
+// Single quote-free ASCII token so agy's `cmd /C <command>` launcher never escapes `"`
+// into `\"` (Go/Rust Windows arg escaping) and never triggers `cmd /C` outer-quote stripping.
+// The actual quoted Unicode paths live inside the UTF-16 `CODEX_STATUS_BRIDGE_CMD` env var.
+const STATUSLINE_BRIDGE_COMMAND: &str = "%CODEX_STATUS_BRIDGE_CMD%";
 
-pub fn build_bridge_script_content() -> &'static str {
-    "@echo off\r\nsetlocal DisableDelayedExpansion\r\n\"%CODEX_STATUS_BRIDGE_EXE%\" --statusline-bridge \"%CODEX_STATUS_QUOTA_PATH%\"\r\n"
+pub fn build_statusline_command() -> &'static str {
+    STATUSLINE_BRIDGE_COMMAND
+}
+
+fn build_bridge_command_env_value(config: &AgyHostConfig) -> OsString {
+    let mut cmd = OsString::from("\"");
+    cmd.push(config.bridge_exe.as_os_str());
+    cmd.push("\" --statusline-bridge \"");
+    cmd.push(config.quota_path.as_os_str());
+    cmd.push("\"");
+    cmd
 }
 
 pub fn build_statusline_settings_json(workspace_dir: &Path) -> Value {
-    let bridge_script_path = workspace_dir.join(BRIDGE_SCRIPT_NAME);
     json!({
         "trustedWorkspaces": [workspace_dir.to_string_lossy()],
         "statusLine": {
             "type": "command",
-            "command": bridge_script_path.to_string_lossy(),
+            "command": build_statusline_command(),
             "enabled": true,
             "stack_with_default": false
         }
     })
+}
+
+fn build_conpty_startup_info(attr_list: LPPROC_THREAD_ATTRIBUTE_LIST) -> STARTUPINFOEXW {
+    let mut startup_info = STARTUPINFOEXW::default();
+    startup_info.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+    // Set STARTF_USESTDHANDLES with null std handles so Windows binds the child's
+    // console stdio to the PseudoConsole instead of inheriting redirected parent pipes,
+    // and STARTF_USESHOWWINDOW + SW_HIDE (never CREATE_NO_WINDOW) so ConPTY never
+    // flashes a visible console window on launch.
+    startup_info.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    startup_info.StartupInfo.wShowWindow = SW_HIDE.0 as u16;
+    startup_info.lpAttributeList = attr_list;
+    startup_info
 }
 
 struct DrainGuard {
@@ -417,9 +445,8 @@ fn spawn_hosted_agy(agy_exe: &Path, config: &AgyHostConfig) -> Result<HostedAgy,
         fs::create_dir_all(parent)?;
     }
 
-    let bridge_script_path = config.workspace_dir.join(BRIDGE_SCRIPT_NAME);
-    let bridge_script = build_bridge_script_content();
-    write_bytes_atomic(&bridge_script_path, bridge_script.as_bytes())?;
+    // Clean up any legacy bridge.cmd left over from v0.6.22/v0.6.23 workspaces.
+    let _ = fs::remove_file(config.workspace_dir.join(LEGACY_BRIDGE_SCRIPT_NAME));
 
     let settings_json = build_statusline_settings_json(&config.workspace_dir);
     write_json_atomic(&config.settings_path, &settings_json)?;
@@ -497,12 +524,7 @@ fn spawn_hosted_agy(agy_exe: &Path, config: &AgyHostConfig) -> Result<HostedAgy,
 
     let attr_list =
         ProcThreadAttrList::new_with_pseudoconsole(drain_guard.pty.as_ref().expect("pty").0)?;
-    let mut startup_info = STARTUPINFOEXW::default();
-    startup_info.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
-    // Set STARTF_USESTDHANDLES with null std handles so Windows binds the child's
-    // console stdio to the PseudoConsole instead of inheriting redirected parent pipes.
-    startup_info.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    startup_info.lpAttributeList = attr_list.ptr;
+    let startup_info = build_conpty_startup_info(attr_list.ptr);
 
     let app_wide = wide0(agy_exe);
     let cmd_str =
@@ -600,7 +622,8 @@ fn build_child_environment(config: &AgyHostConfig) -> Vec<u16> {
         "AGY_CLI_DISABLE_AUTO_UPDATE".to_owned(),
         (OsString::from("AGY_CLI_DISABLE_AUTO_UPDATE"), OsString::from("1")),
     );
-    // Pass Unicode paths via UTF-16 environment block so pure-ASCII bridge.cmd never needs `chcp`.
+    // Pass Unicode paths via UTF-16 environment block so `%CODEX_STATUS_BRIDGE_CMD%` works with
+    // spaces/CJK paths without a temporary `bridge.cmd` or literal quotes in `statusLine.command`.
     vars.insert(
         ENV_BRIDGE_EXE.to_owned(),
         (OsString::from(ENV_BRIDGE_EXE), config.bridge_exe.as_os_str().to_os_string()),
@@ -608,6 +631,10 @@ fn build_child_environment(config: &AgyHostConfig) -> Vec<u16> {
     vars.insert(
         ENV_QUOTA_PATH.to_owned(),
         (OsString::from(ENV_QUOTA_PATH), config.quota_path.as_os_str().to_os_string()),
+    );
+    vars.insert(
+        ENV_BRIDGE_CMD.to_owned(),
+        (OsString::from(ENV_BRIDGE_CMD), build_bridge_command_env_value(config)),
     );
 
     let has_env_proxy =
@@ -849,10 +876,7 @@ mod tests {
         drop(pty_out_write);
 
         let attr_list = ProcThreadAttrList::new_with_pseudoconsole(pty.0).unwrap();
-        let mut startup_info = STARTUPINFOEXW::default();
-        startup_info.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
-        startup_info.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-        startup_info.lpAttributeList = attr_list.ptr;
+        let startup_info = build_conpty_startup_info(attr_list.ptr);
 
         let mut cmd_wide = wide0("cmd.exe /C echo CONPTY_OK");
         let mut proc_info = PROCESS_INFORMATION::default();
@@ -897,22 +921,58 @@ mod tests {
     }
 
     #[test]
-    fn bridge_script_and_settings_use_absolute_path_without_chcp() {
-        let workspace = Path::new(r"C:\Users\Alice Bob\AppData\Local\CodexStatus\agy-workspace");
+    fn conpty_startup_info_sets_hide_window_and_stdhandles() {
+        let attr_ptr = LPPROC_THREAD_ATTRIBUTE_LIST(std::ptr::null_mut());
+        let startup_info = build_conpty_startup_info(attr_ptr);
+        assert_eq!(startup_info.StartupInfo.cb, size_of::<STARTUPINFOEXW>() as u32);
+        assert_eq!(startup_info.StartupInfo.dwFlags, STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW);
+        assert_eq!(startup_info.StartupInfo.wShowWindow, SW_HIDE.0 as u16);
+    }
 
-        let script = build_bridge_script_content();
-        assert!(script.is_ascii());
-        assert!(!script.to_ascii_lowercase().contains("chcp"));
-        assert!(script.contains("setlocal DisableDelayedExpansion"));
-        assert!(script.contains("%CODEX_STATUS_BRIDGE_EXE%"));
-        assert!(script.contains("%CODEX_STATUS_QUOTA_PATH%"));
-        assert!(script.contains("--statusline-bridge"));
+    #[test]
+    fn statusline_settings_use_utf16_env_var_command_without_bridge_cmd() {
+        let workspace = Path::new(r"C:\Users\张三 Alice\AppData\Local\CodexStatus\agy-workspace");
+        let bridge_exe =
+            Path::new(r"C:\Users\张三 Alice\AppData\Local\Programs\CodexStatus\CodexStatus.exe");
+        let quota_path = Path::new(r"C:\Users\张三 Alice\AppData\Local\CodexStatus\agy-quota.json");
 
         let settings = build_statusline_settings_json(workspace);
         let command = settings["statusLine"]["command"].as_str().unwrap();
-        assert_eq!(
-            command,
-            r"C:\Users\Alice Bob\AppData\Local\CodexStatus\agy-workspace\bridge.cmd"
+        assert_eq!(command, "%CODEX_STATUS_BRIDGE_CMD%");
+        assert!(command.is_ascii());
+        assert!(!command.contains('"'));
+        assert!(!command.contains(' '));
+        assert!(!command.to_ascii_lowercase().contains("bridge.cmd"));
+        assert!(!command.to_ascii_lowercase().contains("chcp"));
+
+        let cfg = AgyHostConfig {
+            workspace_dir: workspace.to_path_buf(),
+            settings_path: workspace.join("agy-statusline-settings.json"),
+            quota_path: quota_path.to_path_buf(),
+            bridge_exe: bridge_exe.to_path_buf(),
+        };
+        let env_block = build_child_environment(&cfg);
+        let entries: Vec<String> = env_block
+            .split(|&c| c == 0)
+            .filter(|slice| !slice.is_empty())
+            .map(String::from_utf16_lossy)
+            .collect();
+        assert!(
+            entries.iter().any(|e| e == &format!("{ENV_BRIDGE_EXE}={}", bridge_exe.display())),
+            "missing {ENV_BRIDGE_EXE} in child environment"
+        );
+        assert!(
+            entries.iter().any(|e| e == &format!("{ENV_QUOTA_PATH}={}", quota_path.display())),
+            "missing {ENV_QUOTA_PATH} in child environment"
+        );
+        let expected_bridge_cmd = format!(
+            "{ENV_BRIDGE_CMD}=\"{}\" --statusline-bridge \"{}\"",
+            bridge_exe.display(),
+            quota_path.display()
+        );
+        assert!(
+            entries.iter().any(|e| e == &expected_bridge_cmd),
+            "missing {ENV_BRIDGE_CMD} in child environment"
         );
     }
 
@@ -960,10 +1020,7 @@ mod tests {
         });
 
         let attr_list = ProcThreadAttrList::new_with_pseudoconsole(pty.0).unwrap();
-        let mut startup_info = STARTUPINFOEXW::default();
-        startup_info.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
-        startup_info.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-        startup_info.lpAttributeList = attr_list.ptr;
+        let startup_info = build_conpty_startup_info(attr_list.ptr);
 
         // Exit with 259 (STILL_ACTIVE) after a short pause so we can verify both alternating
         // resize while alive and WaitForSingleObject exit detection after exit code 259.
