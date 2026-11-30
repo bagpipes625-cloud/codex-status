@@ -1409,4 +1409,25 @@ mod tests {
 
         fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn normalizes_windows_proxy_server_values() {
+        assert_eq!(
+            normalize_proxy_server("127.0.0.1:7897").as_deref(),
+            Some("http://127.0.0.1:7897")
+        );
+        assert_eq!(
+            normalize_proxy_server("http=127.0.0.1:8080;https=127.0.0.1:8443").as_deref(),
+            Some("http://127.0.0.1:8443")
+        );
+        assert_eq!(
+            normalize_proxy_server("PROXY 127.0.0.1:7897; DIRECT").as_deref(),
+            Some("http://127.0.0.1:7897")
+        );
+        assert_eq!(
+            normalize_proxy_server("SOCKS 127.0.0.1:7897; DIRECT").as_deref(),
+            Some("socks5://127.0.0.1:7897")
+        );
+        assert_eq!(normalize_proxy_server("DIRECT"), None);
+    }
 }
