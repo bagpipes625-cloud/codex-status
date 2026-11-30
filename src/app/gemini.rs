@@ -177,6 +177,7 @@ impl AppState {
         unsafe {
             let _ = InvalidateRect(Some(self.flyout), None, false);
         }
+        self.sync_settings_window();
     }
 
     pub(super) fn stop_gemini_host_async(&mut self) {
@@ -190,6 +191,7 @@ impl AppState {
         if let Some(session) = self.gemini_host.as_mut().and_then(|h| h.take_session()) {
             drop_session_off_thread(session);
         }
+        self.sync_settings_window();
     }
 
     pub(super) fn finish_gemini_host_start(&mut self, outcome: GeminiHostStartOutcome) {
@@ -235,6 +237,7 @@ impl AppState {
         if self.settings.provider == ProviderKind::Gemini {
             self.refresh_gemini_local(false);
         }
+        self.sync_settings_window();
     }
 
     fn start_gemini_fast_sync(&mut self) {
@@ -368,6 +371,7 @@ impl AppState {
                     self.gemini_scheduler.record_sync_window_expired(updated_after);
                 if newly_unresponsive {
                     self.notify_gemini_statusline_unresponsive();
+                    self.sync_settings_window();
                 }
             }
             self.gemini_scheduler

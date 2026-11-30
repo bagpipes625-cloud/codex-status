@@ -156,10 +156,12 @@ fn ensure_renderer(slot: &mut Option<Renderer>) -> Result<&mut Renderer> {
 pub(super) fn reset_fallback() {
     PERMANENT_FALLBACK.with(|fallback| fallback.set(false));
     CONSECUTIVE_FAILURES.with(|count| count.set(0));
+    settings_window::reset_fallback();
 }
 
 pub(super) fn release_all() {
     RENDERER.with(|slot| *slot.borrow_mut() = None);
+    settings_window::release();
     reset_fallback();
 }
 
@@ -713,6 +715,7 @@ const fn locale_name(locale: Locale) -> PCWSTR {
 }
 
 mod reset_panel;
+pub(crate) mod settings_window;
 
 #[allow(clippy::too_many_arguments)]
 fn draw_frame(

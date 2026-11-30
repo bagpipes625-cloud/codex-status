@@ -183,6 +183,7 @@ impl AppState {
         unsafe {
             let _ = InvalidateRect(Some(self.flyout), None, false);
         }
+        self.sync_settings_window();
     }
 
     pub(super) fn activate_history_hit(&mut self, hit: ui::HistoryHit) {

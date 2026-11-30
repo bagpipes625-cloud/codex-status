@@ -21,11 +21,13 @@ mod format;
 mod gdi;
 mod history_view;
 pub(crate) mod layout;
+pub mod settings_layout;
 mod theme;
 
 #[cfg(test)]
 mod render_tests;
 
+pub use direct2d::settings_window::SettingsWindowView;
 pub use format::{Locale, tooltip};
 pub use history_view::{
     HistoryHit, HistoryNavigation, HistoryPage, HoveredHistoryDay, ResourcePage, UsageSummaryWeek,
@@ -218,6 +220,57 @@ pub fn prewarm_card_renderer(
 
 pub fn release_card_renderer() {
     direct2d::release_all();
+}
+
+pub fn release_settings_renderer() {
+    direct2d::settings_window::release();
+}
+
+pub fn paint_settings_window(
+    hwnd: HWND,
+    locale: Locale,
+    theme: Theme,
+    view: &SettingsWindowView<'_>,
+) -> bool {
+    unsafe {
+        let mut paint = PAINTSTRUCT::default();
+        let hdc = BeginPaint(hwnd, &mut paint);
+        let mut client = RECT::default();
+        let _ = GetClientRect(hwnd, &mut client);
+        let width = (client.right - client.left).max(1);
+        let height = (client.bottom - client.top).max(1);
+        let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96);
+
+        let input = direct2d::settings_window::SettingsPaintInput {
+            hwnd,
+            pixel_size: (width, height),
+            dpi,
+            locale,
+            theme,
+            view,
+        };
+        let painted = direct2d::settings_window::paint(&input);
+        if !painted {
+            let buffer = CreateCompatibleDC(Some(hdc));
+            let bitmap = CreateCompatibleBitmap(hdc, width, height);
+            if !buffer.is_invalid() && !bitmap.is_invalid() {
+                let old_bitmap = SelectObject(buffer, HGDIOBJ(bitmap.0));
+                direct2d::settings_window::paint_gdi(buffer, &input);
+                let _ = BitBlt(hdc, 0, 0, width, height, Some(buffer), 0, 0, SRCCOPY);
+                let _ = SelectObject(buffer, old_bitmap);
+            } else {
+                direct2d::settings_window::paint_gdi(hdc, &input);
+            }
+            if !bitmap.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(bitmap.0));
+            }
+            if !buffer.is_invalid() {
+                let _ = DeleteDC(buffer);
+            }
+        }
+        let _ = EndPaint(hwnd, &paint);
+        painted
+    }
 }
 
 pub fn reset_card_renderer_fallback() {

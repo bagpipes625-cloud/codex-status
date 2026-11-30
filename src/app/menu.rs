@@ -1,15 +1,13 @@
-use super::tray::quota_switching_available;
 use super::*;
-use crate::model::{ProviderKind, QuotaKind};
+use crate::model::ProviderKind;
 use crate::winutil::wide0;
 use windows::Win32::Foundation::{LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, HMENU, MF_CHECKED, MF_GRAYED,
-    MF_POPUP, MF_SEPARATOR, MF_STRING, PostMessageW, SW_SHOWNORMAL, SetForegroundWindow,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_CLOSE,
-    WM_NULL,
+    MF_SEPARATOR, MF_STRING, PostMessageW, SW_SHOWNORMAL, SetForegroundWindow, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_CLOSE, WM_NULL,
 };
 use windows::core::{PCWSTR, w};
 
@@ -17,28 +15,8 @@ const CMD_REFRESH: u32 = 100;
 const CMD_USAGE: u32 = 101;
 const CMD_PROVIDER_CODEX: u32 = 102;
 const CMD_PROVIDER_GEMINI: u32 = 103;
-const CMD_DISPLAY_FIVE_HOUR: u32 = 105;
-const CMD_DISPLAY_WEEKLY: u32 = 106;
-const CMD_GEMINI_HOST_TOGGLE: u32 = 107;
-const CMD_GEMINI_HOST_RESTART: u32 = 108;
-const CMD_GEMINI_AUTO_REFRESH: u32 = 109;
-const CMD_INTERVAL_1: u32 = 111;
-const CMD_INTERVAL_5: u32 = 115;
-const CMD_EXPAND_REFRESH_TOGGLE: u32 = 120;
-const CMD_EXPAND_INTERVAL_1: u32 = 121;
-const CMD_EXPAND_INTERVAL_5: u32 = 122;
-const CMD_EXPAND_INTERVAL_10: u32 = 123;
-const CMD_EXPAND_INTERVAL_15: u32 = 124;
-const CMD_INTERVAL_15: u32 = 125;
-const CMD_ALERT_OFF: u32 = 130;
-const CMD_ALERT_10: u32 = 131;
-const CMD_ALERT_20: u32 = 132;
-const CMD_ALERT_30: u32 = 133;
-const CMD_STARTUP: u32 = 140;
+const CMD_SETTINGS: u32 = 104;
 const CMD_UPDATE: u32 = 150;
-const CMD_THEME_SYSTEM: u32 = 160;
-const CMD_THEME_LIGHT: u32 = 161;
-const CMD_THEME_DARK: u32 = 162;
 const CMD_EXIT: u32 = 199;
 
 const USAGE_URL: &str = "https://chatgpt.com/codex/settings/usage";
@@ -63,28 +41,62 @@ impl Drop for MenuHandle {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ProviderMenuOptions {
-    show_refresh_intervals: bool,
-    show_gemini_host_controls: bool,
-    show_gemini_auto_refresh: bool,
-    gemini_host_restart_enabled: bool,
+enum MenuEntry {
+    Item { command: u32, label: &'static str, checked: bool, enabled: bool },
+    Separator,
 }
 
-fn provider_menu_options(provider: ProviderKind, gemini_host_running: bool) -> ProviderMenuOptions {
-    match provider {
-        ProviderKind::Codex => ProviderMenuOptions {
-            show_refresh_intervals: true,
-            show_gemini_host_controls: false,
-            show_gemini_auto_refresh: false,
-            gemini_host_restart_enabled: false,
+fn flat_menu_entries(
+    provider: ProviderKind,
+    reset_panel_busy: bool,
+    locale: ui::Locale,
+) -> [MenuEntry; 9] {
+    let allow_provider_switch = !reset_panel_busy;
+    let usage_label = match provider {
+        ProviderKind::Codex => locale.text("Open Codex usage", "打开 Codex 用量页"),
+        ProviderKind::Gemini => locale.text("Open Gemini usage", "打开 Gemini 用量页"),
+    };
+    [
+        MenuEntry::Item {
+            command: CMD_PROVIDER_CODEX,
+            label: "Codex",
+            checked: provider == ProviderKind::Codex,
+            enabled: allow_provider_switch,
         },
-        ProviderKind::Gemini => ProviderMenuOptions {
-            show_refresh_intervals: false,
-            show_gemini_host_controls: true,
-            show_gemini_auto_refresh: true,
-            gemini_host_restart_enabled: gemini_host_running,
+        MenuEntry::Item {
+            command: CMD_PROVIDER_GEMINI,
+            label: "Gemini",
+            checked: provider == ProviderKind::Gemini,
+            enabled: allow_provider_switch,
         },
-    }
+        MenuEntry::Separator,
+        MenuEntry::Item {
+            command: CMD_REFRESH,
+            label: locale.text("Refresh now", "立即刷新"),
+            checked: false,
+            enabled: true,
+        },
+        MenuEntry::Item { command: CMD_USAGE, label: usage_label, checked: false, enabled: true },
+        MenuEntry::Separator,
+        MenuEntry::Item {
+            command: CMD_SETTINGS,
+            label: locale.text("Settings…", "设置…"),
+            checked: false,
+            enabled: true,
+        },
+        MenuEntry::Item {
+            command: CMD_UPDATE,
+            label: locale.text("Check for updates", "检查更新"),
+            checked: false,
+            enabled: true,
+        },
+        MenuEntry::Item {
+            command: CMD_EXIT,
+            label: locale.text("Exit AgentStatus", "退出 AgentStatus"),
+            checked: false,
+            enabled: true,
+        },
+    ]
 }
 
 pub(super) unsafe fn show_context_menu(state_ptr: *mut AppState) {
@@ -126,193 +138,19 @@ pub(super) unsafe fn show_context_menu(state_ptr: *mut AppState) {
 }
 
 impl AppState {
-    fn build_menu(&mut self) -> windows::core::Result<HMENU> {
+    fn build_menu(&self) -> windows::core::Result<HMENU> {
         let owned_menu = MenuHandle(unsafe { CreatePopupMenu()? });
         let menu = owned_menu.0;
-        let startup_enabled = startup::is_enabled();
-        let gemini_host_running = self.gemini_host_running();
-        let gemini_host_starting = self.gemini_host_starting();
-        let options = provider_menu_options(self.settings.provider, gemini_host_running);
+        let entries = flat_menu_entries(self.settings.provider, self.reset_panel.busy, self.locale);
         unsafe {
-            let allow_provider_switch = !self.reset_panel.busy;
-            append_item(
-                menu,
-                CMD_PROVIDER_CODEX,
-                "Codex",
-                self.settings.provider == ProviderKind::Codex,
-                allow_provider_switch,
-            )?;
-            append_item(
-                menu,
-                CMD_PROVIDER_GEMINI,
-                "Gemini",
-                self.settings.provider == ProviderKind::Gemini,
-                allow_provider_switch,
-            )?;
-            separator(menu)?;
-            append(menu, CMD_REFRESH, self.locale.text("Refresh now", "立即刷新"), false)?;
-            let usage_label = match self.settings.provider {
-                ProviderKind::Codex => self.locale.text("Open Codex usage", "打开 Codex 用量页"),
-                ProviderKind::Gemini => self.locale.text("Open Gemini usage", "打开 Gemini 用量页"),
-            };
-            append(menu, CMD_USAGE, usage_label, false)?;
-            if options.show_gemini_host_controls {
-                separator(menu)?;
-                let toggle_label = if gemini_host_running || gemini_host_starting {
-                    self.locale.text("Stop built-in agy", "停止内置 agy")
-                } else {
-                    self.locale.text("Start built-in agy", "启动内置 agy")
-                };
-                append(menu, CMD_GEMINI_HOST_TOGGLE, toggle_label, false)?;
-                append_item(
-                    menu,
-                    CMD_GEMINI_HOST_RESTART,
-                    self.locale.text("Restart built-in agy", "重启内置 agy"),
-                    false,
-                    options.gemini_host_restart_enabled,
-                )?;
+            for entry in entries {
+                match entry {
+                    MenuEntry::Item { command, label, checked, enabled } => {
+                        append_item(menu, command, label, checked, enabled)?;
+                    }
+                    MenuEntry::Separator => separator(menu)?,
+                }
             }
-            separator(menu)?;
-            if quota_switching_available(&self.active_slot().display) {
-                append(
-                    menu,
-                    CMD_DISPLAY_FIVE_HOUR,
-                    self.locale.text("Show 5-hour quota", "显示5小时额度"),
-                    self.settings.display_quota == QuotaKind::FiveHour,
-                )?;
-                append(
-                    menu,
-                    CMD_DISPLAY_WEEKLY,
-                    self.locale.text("Show weekly quota", "显示周额度"),
-                    self.settings.display_quota == QuotaKind::Weekly,
-                )?;
-                separator(menu)?;
-            }
-
-            let refresh_sub = MenuHandle(CreatePopupMenu()?);
-            if options.show_refresh_intervals {
-                append(
-                    refresh_sub.0,
-                    CMD_INTERVAL_1,
-                    self.locale.text("Refresh every 1 minute", "每 1 分钟刷新"),
-                    self.settings.refresh_minutes == 1,
-                )?;
-                append(
-                    refresh_sub.0,
-                    CMD_INTERVAL_5,
-                    self.locale.text("Refresh every 5 minutes", "每 5 分钟刷新"),
-                    self.settings.refresh_minutes == 5,
-                )?;
-                append(
-                    refresh_sub.0,
-                    CMD_INTERVAL_15,
-                    self.locale.text("Refresh every 15 minutes", "每 15 分钟刷新"),
-                    self.settings.refresh_minutes == 15,
-                )?;
-                separator(refresh_sub.0)?;
-            }
-            if options.show_gemini_auto_refresh {
-                append(
-                    refresh_sub.0,
-                    CMD_GEMINI_AUTO_REFRESH,
-                    self.locale
-                        .text("Gemini Auto-Refresh (Activity)", "Gemini 自动刷新（活动触发）"),
-                    self.settings.gemini_auto_refresh_enabled,
-                )?;
-            }
-            let expand_sub = MenuHandle(CreatePopupMenu()?);
-            append(
-                expand_sub.0,
-                CMD_EXPAND_REFRESH_TOGGLE,
-                self.locale.text("Enable Refresh on Open", "开启展开刷新"),
-                self.settings.refresh_on_expand_enabled,
-            )?;
-            separator(expand_sub.0)?;
-            for (command, mins) in [
-                (CMD_EXPAND_INTERVAL_1, 1_u32),
-                (CMD_EXPAND_INTERVAL_5, 5_u32),
-                (CMD_EXPAND_INTERVAL_10, 10_u32),
-                (CMD_EXPAND_INTERVAL_15, 15_u32),
-            ] {
-                let label = match self.locale {
-                    ui::Locale::Chinese => format!("{mins} 分钟"),
-                    _ => format!("{mins} min"),
-                };
-                append_item(
-                    expand_sub.0,
-                    command,
-                    &label,
-                    self.settings.refresh_on_expand_interval_mins == mins,
-                    self.settings.refresh_on_expand_enabled,
-                )?;
-            }
-            append_submenu(
-                refresh_sub.0,
-                expand_sub,
-                self.locale.text("Refresh on Open", "展开面板刷新"),
-            )?;
-            separator(refresh_sub.0)?;
-            append(
-                refresh_sub.0,
-                CMD_ALERT_OFF,
-                self.locale.text("Low-quota alerts off", "关闭低额度提醒"),
-                self.settings.alert_threshold.is_none(),
-            )?;
-            for (command, threshold) in [(CMD_ALERT_10, 10), (CMD_ALERT_20, 20), (CMD_ALERT_30, 30)]
-            {
-                let label = match (self.locale, threshold) {
-                    (ui::Locale::Chinese, value) => format!("剩余低于 {value}% 时提醒"),
-                    (_, value) => format!("Alert below {value}%"),
-                };
-                append(
-                    refresh_sub.0,
-                    command,
-                    &label,
-                    self.settings.alert_threshold == Some(threshold),
-                )?;
-            }
-            append_submenu(menu, refresh_sub, self.locale.text("Refresh & alerts", "刷新与提醒"))?;
-
-            let system_sub = MenuHandle(CreatePopupMenu()?);
-            append(
-                system_sub.0,
-                CMD_THEME_SYSTEM,
-                self.locale.text("Theme: system", "主题：跟随系统"),
-                self.settings.theme == "system",
-            )?;
-            append(
-                system_sub.0,
-                CMD_THEME_LIGHT,
-                self.locale.text("Theme: light", "主题：浅色"),
-                self.settings.theme == "light",
-            )?;
-            append(
-                system_sub.0,
-                CMD_THEME_DARK,
-                self.locale.text("Theme: dark", "主题：深色"),
-                self.settings.theme == "dark",
-            )?;
-            separator(system_sub.0)?;
-            append(
-                system_sub.0,
-                CMD_STARTUP,
-                self.locale.text("Start with Windows", "开机自动启动"),
-                startup_enabled,
-            )?;
-            append_submenu(
-                menu,
-                system_sub,
-                self.locale.text("Appearance & system", "界面与系统"),
-            )?;
-
-            separator(menu)?;
-            append(menu, CMD_UPDATE, self.locale.text("Check for updates", "检查更新"), false)?;
-            append(
-                menu,
-                CMD_EXIT,
-                self.locale.text("Exit AgentStatus", "退出 AgentStatus"),
-                false,
-            )?;
         }
         Ok(owned_menu.into_raw())
     }
@@ -344,6 +182,7 @@ impl AppState {
                 self.request_start_gemini_host(false);
             }
             self.refresh_gemini_local(false);
+            self.sync_settings_window();
             return;
         }
         // Built-in agy only runs in Gemini mode: stop it immediately when switching back to Codex.
@@ -355,6 +194,7 @@ impl AppState {
         if stale && !self.active_slot().refreshing {
             self.start_refresh(false);
         }
+        self.sync_settings_window();
     }
 
     unsafe fn handle_command(&mut self, command: u32) {
@@ -363,26 +203,6 @@ impl AppState {
                 0 => {}
                 CMD_PROVIDER_CODEX => self.switch_provider(ProviderKind::Codex),
                 CMD_PROVIDER_GEMINI => self.switch_provider(ProviderKind::Gemini),
-                CMD_GEMINI_HOST_TOGGLE => self.toggle_gemini_host(),
-                CMD_GEMINI_HOST_RESTART => self.restart_gemini_host(),
-                CMD_GEMINI_AUTO_REFRESH => self.toggle_gemini_auto_refresh(),
-                CMD_EXPAND_REFRESH_TOGGLE => {
-                    self.settings.refresh_on_expand_enabled =
-                        !self.settings.refresh_on_expand_enabled;
-                    self.persist_settings();
-                }
-                CMD_EXPAND_INTERVAL_1
-                | CMD_EXPAND_INTERVAL_5
-                | CMD_EXPAND_INTERVAL_10
-                | CMD_EXPAND_INTERVAL_15 => {
-                    self.settings.refresh_on_expand_interval_mins = match command {
-                        CMD_EXPAND_INTERVAL_1 => 1,
-                        CMD_EXPAND_INTERVAL_5 => 5,
-                        CMD_EXPAND_INTERVAL_15 => 15,
-                        _ => 10,
-                    };
-                    self.persist_settings();
-                }
                 CMD_REFRESH => {
                     self.start_refresh(true);
                     self.prefetch_other_provider(true);
@@ -394,62 +214,8 @@ impl AppState {
                     };
                     self.open_url(url);
                 }
+                CMD_SETTINGS => self.open_or_focus_settings_window(),
                 CMD_UPDATE => self.start_update_check(),
-                CMD_DISPLAY_FIVE_HOUR | CMD_DISPLAY_WEEKLY => {
-                    let kind = if command == CMD_DISPLAY_WEEKLY {
-                        QuotaKind::Weekly
-                    } else {
-                        QuotaKind::FiveHour
-                    };
-                    self.select_display_quota(kind);
-                }
-                CMD_INTERVAL_1 | CMD_INTERVAL_5 | CMD_INTERVAL_15 => {
-                    self.settings.refresh_minutes = match command {
-                        CMD_INTERVAL_1 => 1,
-                        CMD_INTERVAL_15 => 15,
-                        _ => 5,
-                    };
-                    self.persist_settings();
-                    self.reset_refresh_timer(self.settings.refresh_minutes.saturating_mul(60_000));
-                }
-                CMD_ALERT_OFF | CMD_ALERT_10 | CMD_ALERT_20 | CMD_ALERT_30 => {
-                    self.settings.alert_threshold = match command {
-                        CMD_ALERT_10 => Some(10),
-                        CMD_ALERT_20 => Some(20),
-                        CMD_ALERT_30 => Some(30),
-                        _ => None,
-                    };
-                    self.settings.last_alert_reset = None;
-                    self.settings.last_alert_reset_gemini = None;
-                    self.persist_settings();
-                    self.maybe_alert();
-                }
-                CMD_STARTUP => {
-                    let result = if startup::is_enabled() {
-                        startup::disable()
-                    } else {
-                        std::env::current_exe().and_then(|path| startup::enable(&path))
-                    };
-                    if let Err(error) = result {
-                        self.show_balloon(
-                            self.locale.text("Startup setting failed", "开机启动设置失败"),
-                            &error.to_string(),
-                        );
-                    }
-                }
-                CMD_THEME_SYSTEM | CMD_THEME_LIGHT | CMD_THEME_DARK => {
-                    self.settings.theme = match command {
-                        CMD_THEME_LIGHT => "light",
-                        CMD_THEME_DARK => "dark",
-                        _ => "system",
-                    }
-                    .to_owned();
-                    self.persist_settings();
-                    self.theme = ui::detect_theme(&self.settings.theme);
-                    ui::configure_flyout(self.flyout, self.theme);
-                    let _ = self.update_tray(false);
-                    let _ = InvalidateRect(Some(self.flyout), None, true);
-                }
                 CMD_EXIT => {
                     let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
                 }
@@ -480,15 +246,6 @@ impl AppState {
     }
 }
 
-unsafe fn append(
-    menu: HMENU,
-    command: u32,
-    label: &str,
-    checked: bool,
-) -> windows::core::Result<()> {
-    unsafe { append_item(menu, command, label, checked, true) }
-}
-
 unsafe fn append_item(
     menu: HMENU,
     command: u32,
@@ -509,22 +266,6 @@ unsafe fn append_item(
     }
 }
 
-unsafe fn append_submenu(
-    parent: HMENU,
-    submenu: MenuHandle,
-    label: &str,
-) -> windows::core::Result<()> {
-    unsafe {
-        let text = wide0(label);
-        let raw = submenu.into_raw();
-        if let Err(err) = AppendMenuW(parent, MF_POPUP, raw.0 as usize, PCWSTR(text.as_ptr())) {
-            let _ = DestroyMenu(raw);
-            return Err(err);
-        }
-        Ok(())
-    }
-}
-
 unsafe fn separator(menu: HMENU) -> windows::core::Result<()> {
     unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) }
 }
@@ -534,23 +275,74 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hides_refresh_intervals_and_shows_host_controls_in_gemini_mode() {
-        let codex = provider_menu_options(ProviderKind::Codex, true);
-        assert!(codex.show_refresh_intervals);
-        assert!(!codex.show_gemini_host_controls);
-        assert!(!codex.show_gemini_auto_refresh);
-        assert!(!codex.gemini_host_restart_enabled);
+    fn tray_menu_is_flat_seven_items_with_dynamic_usage_label_and_busy_guard() {
+        let codex = flat_menu_entries(ProviderKind::Codex, false, ui::Locale::Chinese);
+        let item_count = codex.iter().filter(|e| matches!(e, MenuEntry::Item { .. })).count();
+        assert_eq!(item_count, 7);
+        assert_eq!(
+            codex[0],
+            MenuEntry::Item {
+                command: CMD_PROVIDER_CODEX,
+                label: "Codex",
+                checked: true,
+                enabled: true,
+            }
+        );
+        assert_eq!(
+            codex[1],
+            MenuEntry::Item {
+                command: CMD_PROVIDER_GEMINI,
+                label: "Gemini",
+                checked: false,
+                enabled: true,
+            }
+        );
+        assert_eq!(
+            codex[4],
+            MenuEntry::Item {
+                command: CMD_USAGE,
+                label: "打开 Codex 用量页",
+                checked: false,
+                enabled: true,
+            }
+        );
+        assert_eq!(
+            codex[6],
+            MenuEntry::Item {
+                command: CMD_SETTINGS,
+                label: "设置…",
+                checked: false,
+                enabled: true,
+            }
+        );
 
-        let gemini_running = provider_menu_options(ProviderKind::Gemini, true);
-        assert!(!gemini_running.show_refresh_intervals);
-        assert!(gemini_running.show_gemini_host_controls);
-        assert!(gemini_running.show_gemini_auto_refresh);
-        assert!(gemini_running.gemini_host_restart_enabled);
-
-        let gemini_stopped = provider_menu_options(ProviderKind::Gemini, false);
-        assert!(!gemini_stopped.show_refresh_intervals);
-        assert!(gemini_stopped.show_gemini_host_controls);
-        assert!(gemini_stopped.show_gemini_auto_refresh);
-        assert!(!gemini_stopped.gemini_host_restart_enabled);
+        let gemini_busy = flat_menu_entries(ProviderKind::Gemini, true, ui::Locale::English);
+        assert_eq!(
+            gemini_busy[0],
+            MenuEntry::Item {
+                command: CMD_PROVIDER_CODEX,
+                label: "Codex",
+                checked: false,
+                enabled: false,
+            }
+        );
+        assert_eq!(
+            gemini_busy[1],
+            MenuEntry::Item {
+                command: CMD_PROVIDER_GEMINI,
+                label: "Gemini",
+                checked: true,
+                enabled: false,
+            }
+        );
+        assert_eq!(
+            gemini_busy[4],
+            MenuEntry::Item {
+                command: CMD_USAGE,
+                label: "Open Gemini usage",
+                checked: false,
+                enabled: true,
+            }
+        );
     }
 }

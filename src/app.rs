@@ -48,6 +48,7 @@ mod flyout;
 mod gemini;
 mod menu;
 mod reset_panel;
+mod settings_window;
 mod tray;
 
 use flyout::{HistoryWheelState, pointer_coordinates, standard_back_message, wheel_delta};
@@ -371,6 +372,7 @@ struct AppState {
     hovered_history_values: bool,
     refresh_button_pressed: bool,
     history_wheel: HistoryWheelState,
+    settings_window: settings_window::SettingsWindowState,
 }
 
 pub fn run() -> Result<(), AppError> {
@@ -517,6 +519,7 @@ pub fn run() -> Result<(), AppError> {
         hovered_history_values: false,
         refresh_button_pressed: false,
         history_wheel: HistoryWheelState::default(),
+        settings_window: settings_window::SettingsWindowState::default(),
     });
     let raw = Box::into_raw(state);
     STATE.with(|slot| slot.set(raw));
@@ -638,6 +641,7 @@ fn register_classes(instance: HINSTANCE) -> windows::core::Result<()> {
         if RegisterClassExW(&flyout) == 0 {
             return Err(windows::core::Error::from_thread());
         }
+        settings_window::register_class(instance, cursor)?;
     }
     Ok(())
 }
@@ -751,6 +755,7 @@ unsafe extern "system" fn main_window_proc(
                     ui::configure_flyout(state.flyout, state.theme);
                     let _ = state.update_tray(false);
                     let _ = InvalidateRect(Some(state.flyout), None, true);
+                    state.sync_settings_window();
                     return LRESULT(0);
                 }
                 WM_REFRESH_COMPLETE | WM_UPDATE_COMPLETE | WM_GEMINI_HOST_STARTED => {
@@ -803,6 +808,7 @@ unsafe extern "system" fn main_window_proc(
                     ui::configure_flyout(state.flyout, state.theme);
                     let _ = state.update_tray(false);
                     let _ = InvalidateRect(Some(state.flyout), None, true);
+                    state.sync_settings_window();
                     return LRESULT(0);
                 }
                 WM_POWERBROADCAST if wparam.0 == PBT_APMRESUMEAUTOMATIC as usize => {
@@ -1400,6 +1406,7 @@ impl AppState {
         unsafe {
             let _ = InvalidateRect(Some(self.flyout), None, false);
         }
+        self.sync_settings_window();
         if outcome.complete && self.active_slot().refresh_pending {
             self.active_slot_mut().refresh_pending = false;
             self.start_refresh(true);
@@ -1617,6 +1624,7 @@ impl AppState {
     }
 
     fn cleanup_window_resources(&mut self) {
+        self.close_settings_window();
         self.gemini_host_starting = false;
         self.gemini_host_start_gen = self.gemini_host_start_gen.wrapping_add(1);
         if let Some(ref mut host) = self.gemini_host {
