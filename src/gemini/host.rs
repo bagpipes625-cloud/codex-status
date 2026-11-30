@@ -137,7 +137,7 @@ impl AgyHostConfig {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GeminiHostStatus {
-    Running { started_at: Instant },
+    Running,
     Stopped,
     NotInstalled,
 }
@@ -253,7 +253,6 @@ pub(crate) struct HostedAgy {
     #[cfg(test)]
     captured_output: Arc<Mutex<Vec<u8>>>,
     pid: u32,
-    started_at: Instant,
     started_unix: i64,
 }
 
@@ -514,10 +513,6 @@ impl GeminiHost {
         &self.config
     }
 
-    pub fn quota_path(&self) -> &Path {
-        &self.config.quota_path
-    }
-
     pub fn is_running(&mut self) -> bool {
         if let Some(ref session) = self.session {
             if session.is_alive() {
@@ -551,10 +546,8 @@ impl GeminiHost {
     }
 
     pub fn status(&mut self) -> GeminiHostStatus {
-        if self.is_running()
-            && let Some(ref session) = self.session
-        {
-            return GeminiHostStatus::Running { started_at: session.started_at };
+        if self.is_running() {
+            return GeminiHostStatus::Running;
         }
         if resolve_agy_binary().is_none() {
             GeminiHostStatus::NotInstalled
@@ -827,7 +820,6 @@ fn spawn_hosted_agy(agy_exe: &Path, config: &AgyHostConfig) -> Result<HostedAgy,
         #[cfg(test)]
         captured_output,
         pid,
-        started_at: Instant::now(),
         started_unix,
     })
 }
@@ -1293,7 +1285,6 @@ mod tests {
             drain_thread: Some(drain_thread),
             captured_output: Arc::new(Mutex::new(Vec::new())),
             pid: proc_info.dwProcessId,
-            started_at: Instant::now(),
             started_unix: Utc::now().timestamp(),
         };
 

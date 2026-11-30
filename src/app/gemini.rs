@@ -65,6 +65,13 @@ pub(super) fn gemini_refresh_animation_active(
     host_starting || pending_sync || pulse_until.is_some_and(|until| now < until)
 }
 
+fn drop_session_off_thread(session: crate::gemini::host::HostedAgy) {
+    let _ = thread::Builder::new()
+        .name("codex-status-agy-stop".to_owned())
+        .stack_size(128 * 1024)
+        .spawn(move || drop(session));
+}
+
 impl AppState {
     pub(super) fn gemini_host_running(&mut self) -> bool {
         self.gemini_host.as_mut().is_some_and(crate::gemini::GeminiHost::is_running)
@@ -113,10 +120,7 @@ impl AppState {
     }
 
     fn gemini_quota_path(&self) -> PathBuf {
-        self.gemini_host
-            .as_ref()
-            .map(|h| h.quota_path().to_path_buf())
-            .unwrap_or_else(|| self.store.gemini_quota_path())
+        self.store.gemini_quota_path()
     }
 
     pub(super) fn request_start_gemini_host(&mut self, notify_on_error: bool) {
@@ -171,20 +175,14 @@ impl AppState {
         self.gemini_scheduler.reset();
         self.sync_gemini_refresh_animation();
         if let Some(session) = self.gemini_host.as_mut().and_then(|h| h.take_session()) {
-            let _ = thread::Builder::new()
-                .name("codex-status-agy-stop".to_owned())
-                .stack_size(128 * 1024)
-                .spawn(move || drop(session));
+            drop_session_off_thread(session);
         }
     }
 
     pub(super) fn finish_gemini_host_start(&mut self, outcome: GeminiHostStartOutcome) {
         if outcome.generation != self.gemini_host_start_gen {
             if let Ok(session) = outcome.result {
-                let _ = thread::Builder::new()
-                    .name("codex-status-agy-stop".to_owned())
-                    .stack_size(128 * 1024)
-                    .spawn(move || drop(session));
+                drop_session_off_thread(session);
             }
             return;
         }
@@ -195,25 +193,19 @@ impl AppState {
                     self.settings.provider,
                     self.settings.gemini_host_enabled,
                 ) {
-                    let _ = thread::Builder::new()
-                        .name("codex-status-agy-stop".to_owned())
-                        .stack_size(128 * 1024)
-                        .spawn(move || drop(session));
+                    drop_session_off_thread(session);
                     return;
                 }
                 if let Some(ref mut host) = self.gemini_host {
                     if let Some(old) = host.install_session(session) {
-                        let _ = thread::Builder::new()
-                            .name("codex-status-agy-stop".to_owned())
-                            .stack_size(128 * 1024)
-                            .spawn(move || drop(old));
+                        drop_session_off_thread(old);
                     }
                     let started_unix =
                         host.started_unix().unwrap_or_else(|| Utc::now().timestamp());
                     self.gemini_scheduler.on_host_started(
                         Instant::now(),
                         started_unix,
-                        crate::gemini::detect_orca_activity_mtime(),
+                        crate::gemini::detect_agy_activity_mtime(),
                     );
                     self.start_gemini_fast_sync();
                 }
@@ -298,7 +290,7 @@ impl AppState {
         let now = Instant::now();
         let updated_at = self.current_gemini_updated_at();
         self.gemini_scheduler.observe_quota_updated_at(updated_at);
-        let activity_mtime = crate::gemini::detect_orca_activity_mtime();
+        let activity_mtime = crate::gemini::detect_agy_activity_mtime();
         self.gemini_scheduler.observe_activity(now, activity_mtime);
         if self.gemini_scheduler.should_trigger_activity_refresh(now) {
             self.trigger_gemini_usage_refresh();
@@ -317,8 +309,6 @@ impl AppState {
 
     pub(super) fn poll_gemini_fast_sync(&mut self) {
         let expired = self.gemini_fast_sync_until.is_none_or(|until| Instant::now() >= until);
-        let prev_updated_at = self.current_gemini_updated_at();
-        self.gemini_scheduler.observe_quota_updated_at(prev_updated_at);
         self.poll_gemini_local_file(true);
         let updated_after = self.current_gemini_updated_at();
         self.gemini_scheduler.observe_quota_updated_at(updated_after);

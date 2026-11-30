@@ -222,7 +222,7 @@ pub fn fetch_at(
         GeminiHostStatus::Stopped => {
             return Err(failure("Built-in agy host is stopped; start it from the tray menu"));
         }
-        GeminiHostStatus::Running { .. } => {}
+        GeminiHostStatus::Running => {}
     }
 
     let bytes = match read_bounded_file(quota_path, MAX_QUOTA_FILE_BYTES) {
@@ -485,7 +485,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("codex-status-gemini-p28-{suffix}"));
         let path = dir.join("agy-quota.json");
         let now = 1_796_000_000;
-        let running = GeminiHostStatus::Running { started_at: Instant::now() };
+        let running = GeminiHostStatus::Running;
 
         // Legacy file without `content_changed_at` remains readable.
         fs::create_dir_all(&dir).unwrap();
@@ -533,7 +533,7 @@ mod tests {
         let err = fetch_at(&path, GeminiHostStatus::Stopped, now).unwrap_err();
         assert!(err.error.to_string().to_ascii_lowercase().contains("stopped"));
 
-        let running = GeminiHostStatus::Running { started_at: Instant::now() };
+        let running = GeminiHostStatus::Running;
         let err = fetch_at(&path, running, now).unwrap_err();
         assert!(err.error.to_string().to_ascii_lowercase().contains("waiting"));
 

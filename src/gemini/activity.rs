@@ -1,3 +1,4 @@
+use crate::gemini::MAX_FUTURE_CLOCK_SKEW_SECS;
 use crate::winutil::JitterRng;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,37 +9,96 @@ pub const ACTIVITY_BUFFER_MAX_SECS: u64 = 45;
 pub const ACTIVITY_COOLDOWN_MIN_SECS: u64 = 8 * 60;
 pub const ACTIVITY_COOLDOWN_MAX_SECS: u64 = 14 * 60;
 pub const MANUAL_REFRESH_MIN_COOLDOWN_SECS: u64 = 30;
+pub const TUI_READY_FALLBACK_SECS: u64 = 30;
 pub const UNRESPONSIVE_LIMIT: u8 = 3;
 
-const ORCA_ACTIVITY_SIGNAL_FILES: [&str; 3] =
-    ["conversation_summaries.db-wal", "conversation_summaries.db", "jetbox_summaries_proto.pb"];
+const TRANSCRIPT_PROBE_TOP_K: usize = 16;
 
-/// Pure read-only check of Orca/agy conversation activity files under
-/// `%USERPROFILE%\.gemini\antigravity-cli\`. Only reads file metadata (`modified()`),
-/// never opens or locks SQLite files, and quietly returns `None` if absent.
-pub fn detect_orca_activity_mtime() -> Option<SystemTime> {
+/// Pure read-only check of agy/Orca conversation activity under
+/// `%USERPROFILE%\.gemini\antigravity-cli\`.
+///
+/// Signals come exclusively from per-session files:
+/// - `conversations/*.db-wal` (regular file with `len > 0`)
+/// - `brain/<id>/.system_generated/logs/transcript.jsonl` (regular file) for the deduplicated
+///   union of sessions that currently have a non-empty WAL and the top-K most recently modified
+///   `conversations/<id>.db` entries (where `.db` mtime is used solely as a prefilter, never as
+///   an activity signal).
+///
+/// Top-level summary files (`conversation_summaries.db*`, `jetbox_summaries_proto.pb`) and
+/// `history.jsonl` are explicitly excluded to prevent self-triggering from host startup
+/// reconciliation or `/usage` slash commands. Only reads file metadata (`modified()`), never
+/// opens SQLite files or reads transcript contents, and quietly returns `None` if absent.
+pub fn detect_agy_activity_mtime() -> Option<SystemTime> {
     let profile = std::env::var_os("USERPROFILE")?;
     let dir = PathBuf::from(profile).join(".gemini").join("antigravity-cli");
     detect_activity_mtime_in(&dir)
 }
 
-pub fn detect_activity_mtime_in(dir: &Path) -> Option<SystemTime> {
-    ORCA_ACTIVITY_SIGNAL_FILES
-        .iter()
-        .filter_map(|name| fs::metadata(dir.join(name)).and_then(|m| m.modified()).ok())
-        .max()
+pub fn detect_activity_mtime_in(root: &Path) -> Option<SystemTime> {
+    let ceiling = SystemTime::now() + Duration::from_secs(MAX_FUTURE_CLOCK_SKEW_SECS as u64);
+    let accept = |t: SystemTime| (t <= ceiling).then_some(t);
+    let mut best: Option<SystemTime> = None;
+    let mut probe: Vec<String> = Vec::new();
+    let mut dbs: Vec<(SystemTime, String)> = Vec::new();
+
+    if let Ok(rd) = fs::read_dir(root.join("conversations")) {
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if let Some(id) = name.strip_suffix(".db-wal") {
+                // MUST use path-based `fs::metadata`: on Windows NTFS, `DirEntry::metadata()`
+                // returns cached FindFirstFile attributes that stay stale for WAL files held
+                // open by SQLite.
+                if let Ok(m) = fs::metadata(entry.path())
+                    && m.is_file()
+                    && m.len() > 0
+                    && let Some(t) = m.modified().ok().and_then(accept)
+                {
+                    best = best.max(Some(t));
+                    probe.push(id.to_owned());
+                }
+            } else if let Some(id) = name.strip_suffix(".db")
+                && let Ok(m) = entry.metadata()
+                && m.is_file()
+                && let Ok(t) = m.modified()
+            {
+                // Prefilter only: `.db` mtime is never treated as an activity signal.
+                dbs.push((t, id.to_owned()));
+            }
+        }
+    }
+
+    dbs.sort_unstable_by_key(|b| std::cmp::Reverse(b.0));
+    probe.extend(dbs.into_iter().take(TRANSCRIPT_PROBE_TOP_K).map(|(_, id)| id));
+    probe.sort_unstable();
+    probe.dedup();
+
+    let brain = root.join("brain");
+    for id in probe {
+        let p = brain.join(&id).join(".system_generated").join("logs").join("transcript.jsonl");
+        // Path-based `fs::metadata` for fresh NTFS mtime without opening or reading the file.
+        if let Ok(m) = fs::metadata(&p)
+            && m.is_file()
+            && let Some(t) = m.modified().ok().and_then(accept)
+        {
+            best = best.max(Some(t));
+        }
+    }
+
+    best
 }
 
 /// De-mechanized activity-driven `/usage` refresh scheduler.
 ///
-/// - Zero unattended heartbeat: never auto-refreshes without observed conversation activity.
+/// - Zero unattended heartbeat: never auto-refreshes without observed per-session conversation
+///   activity (`conversations/*.db-wal` or `brain/<id>/.system_generated/logs/transcript.jsonl`).
 /// - Anchored random buffer delay (`15..=45s`) from the first observed activity so continuous
 ///   multi-agent activity cannot starve automatic refreshes.
 /// - Random cooldown (`8..=14 min`, `480..=840s`) between automatic `/usage` refreshes.
 /// - Manual refresh requires the host's initial statusLine frame (`updated_at >= host_started_unix`)
-///   or a 30s post-start fallback (in case a `<30s` fast restart with unchanged quota is skipped
-///   by the 30s bridge write throttle), and enforces a `30s` minimum cooldown aligned with the
-///   bridge write throttle.
+///   or a 30s post-start fallback (`TUI_READY_FALLBACK_SECS`, in case a `<30s` fast restart with
+///   unchanged quota is skipped by the 30s bridge write throttle), and enforces a `30s` minimum
+///   cooldown aligned with the bridge write throttle.
 #[derive(Debug, Clone)]
 pub struct ActivityRefreshScheduler {
     rng: JitterRng,
@@ -122,7 +182,7 @@ impl ActivityRefreshScheduler {
             Some(now + Duration::from_secs(MANUAL_REFRESH_MIN_COOLDOWN_SECS));
     }
 
-    /// Observes the latest Orca conversation activity timestamp.
+    /// Observes the latest per-session agy/Orca conversation activity timestamp.
     /// Returns `true` when new activity was detected and scheduled.
     pub fn observe_activity(&mut self, now: Instant, activity_mtime: Option<SystemTime>) -> bool {
         let Some(mtime) = activity_mtime else {
@@ -154,7 +214,7 @@ impl ActivityRefreshScheduler {
         self.initial_frame_ready
             || self.host_started_at.is_some_and(|started| {
                 now.saturating_duration_since(started)
-                    >= Duration::from_secs(MANUAL_REFRESH_MIN_COOLDOWN_SECS)
+                    >= Duration::from_secs(TUI_READY_FALLBACK_SECS)
             })
     }
 
@@ -253,7 +313,37 @@ mod tests {
         parse_statusline_payload, read_quota_updated_at, write_statusline_quota_throttled,
     };
     use serde_json::json;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::UNIX_EPOCH;
+
+    static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_activity_root(label: &str) -> PathBuf {
+        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        std::env::temp_dir().join(format!("codex-status-act-{label}-{nanos}-{seq}"))
+    }
+
+    fn write_file_with_mtime(path: &Path, content: &[u8], mtime: SystemTime) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let mut f = fs::File::create(path).unwrap();
+        if !content.is_empty() {
+            f.write_all(content).unwrap();
+        }
+        f.set_modified(mtime).unwrap();
+    }
+
+    fn transcript_path(root: &Path, id: &str) -> PathBuf {
+        root.join("brain").join(id).join(".system_generated").join("logs").join("transcript.jsonl")
+    }
+
+    fn past_time(secs_ago: u64) -> SystemTime {
+        let now_secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        UNIX_EPOCH + Duration::from_secs(now_secs.saturating_sub(secs_ago))
+    }
 
     fn sample_statusline_json() -> Vec<u8> {
         serde_json::to_vec(&json!({
@@ -269,27 +359,265 @@ mod tests {
         .unwrap()
     }
 
+    // T1
     #[test]
-    fn activity_detector_reads_latest_mtime_and_handles_missing_dir() {
-        let suffix = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let missing = std::env::temp_dir().join(format!("codex-status-missing-orca-{suffix}"));
-        assert!(detect_activity_mtime_in(&missing).is_none());
+    fn activity_ignores_top_level_summary_and_history_files() {
+        let root = temp_activity_root("t1");
+        let t = past_time(10);
+        for name in [
+            "conversation_summaries.db",
+            "conversation_summaries.db-wal",
+            "conversation_summaries.db-shm",
+            "jetbox_summaries_proto.pb",
+            "history.jsonl",
+        ] {
+            write_file_with_mtime(&root.join(name), b"payload", t);
+        }
+        assert_eq!(detect_activity_mtime_in(&root), None);
+        fs::remove_dir_all(root).unwrap();
+    }
 
-        let dir = std::env::temp_dir().join(format!("codex-status-orca-activity-{suffix}"));
-        fs::create_dir_all(&dir).unwrap();
-        assert!(detect_activity_mtime_in(&dir).is_none());
+    // T2
+    #[test]
+    fn activity_ignores_zero_byte_wal() {
+        let root = temp_activity_root("t2");
+        write_file_with_mtime(&root.join("conversations").join("a.db-wal"), b"", past_time(10));
+        assert_eq!(detect_activity_mtime_in(&root), None);
+        fs::remove_dir_all(root).unwrap();
+    }
 
-        fs::write(dir.join("unrelated.txt"), b"x").unwrap();
-        assert!(detect_activity_mtime_in(&dir).is_none());
+    // T3
+    #[test]
+    fn activity_detects_non_empty_wal() {
+        let root = temp_activity_root("t3");
+        let t = past_time(15);
+        write_file_with_mtime(&root.join("conversations").join("a.db-wal"), b"wal-bytes", t);
+        assert_eq!(detect_activity_mtime_in(&root), Some(t));
+        fs::remove_dir_all(root).unwrap();
+    }
 
-        fs::write(dir.join("conversation_summaries.db"), b"db").unwrap();
-        let first = detect_activity_mtime_in(&dir).expect("db mtime");
-        std::thread::sleep(Duration::from_millis(20));
-        fs::write(dir.join("jetbox_summaries_proto.pb"), b"pb").unwrap();
-        let second = detect_activity_mtime_in(&dir).expect("pb mtime");
-        assert!(second >= first);
+    // T4
+    #[test]
+    fn activity_ignores_db_and_shm_files() {
+        let root = temp_activity_root("t4");
+        let t = past_time(15);
+        write_file_with_mtime(&root.join("conversations").join("a.db"), b"sqlite-db", t);
+        write_file_with_mtime(&root.join("conversations").join("a.db-shm"), b"sqlite-shm", t);
+        assert_eq!(detect_activity_mtime_in(&root), None);
+        fs::remove_dir_all(root).unwrap();
+    }
 
-        fs::remove_dir_all(dir).unwrap();
+    // T5
+    #[test]
+    fn activity_detects_transcript_jsonl() {
+        let root = temp_activity_root("t5");
+        let t_db = past_time(60);
+        let t_tr = past_time(20);
+        write_file_with_mtime(&root.join("conversations").join("sess-1.db"), b"db", t_db);
+        write_file_with_mtime(&transcript_path(&root, "sess-1"), b"{}\n", t_tr);
+        assert_eq!(detect_activity_mtime_in(&root), Some(t_tr));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // T6
+    #[test]
+    fn activity_ignores_other_brain_files() {
+        let root = temp_activity_root("t6");
+        let t = past_time(20);
+        write_file_with_mtime(&root.join("conversations").join("sess-1.db"), b"db", t);
+        let brain = root.join("brain").join("sess-1");
+        write_file_with_mtime(
+            &brain.join(".system_generated").join("logs").join("transcript_full.jsonl"),
+            b"{}\n",
+            t,
+        );
+        write_file_with_mtime(
+            &brain
+                .join(".system_generated")
+                .join("chunks")
+                .join("transcript")
+                .join("00000000.jsonl"),
+            b"{}\n",
+            t,
+        );
+        write_file_with_mtime(
+            &brain.join(".system_generated").join("steps").join("1").join("output.txt"),
+            b"out",
+            t,
+        );
+        write_file_with_mtime(&brain.join("scratch").join("x"), b"tmp", t);
+        assert_eq!(detect_activity_mtime_in(&root), None);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // T7
+    #[test]
+    fn activity_returns_max_across_wal_and_transcript() {
+        let root = temp_activity_root("t7");
+        let t1 = past_time(100);
+        let t2 = past_time(40);
+        write_file_with_mtime(&root.join("conversations").join("s1.db-wal"), b"wal", t1);
+        write_file_with_mtime(&transcript_path(&root, "s1"), b"tr", t2);
+        assert_eq!(detect_activity_mtime_in(&root), Some(t2));
+
+        // Swap: WAL newer than transcript
+        write_file_with_mtime(&root.join("conversations").join("s1.db-wal"), b"wal2", t2);
+        write_file_with_mtime(&transcript_path(&root, "s1"), b"tr2", t1);
+        assert_eq!(detect_activity_mtime_in(&root), Some(t2));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // T8
+    #[test]
+    fn activity_missing_dirs_degrade_to_none() {
+        let missing = temp_activity_root("t8-missing");
+        assert_eq!(detect_activity_mtime_in(&missing), None);
+
+        let empty = temp_activity_root("t8-empty");
+        fs::create_dir_all(&empty).unwrap();
+        assert_eq!(detect_activity_mtime_in(&empty), None);
+
+        let only_conv = temp_activity_root("t8-conv");
+        fs::create_dir_all(only_conv.join("conversations")).unwrap();
+        assert_eq!(detect_activity_mtime_in(&only_conv), None);
+
+        let only_brain = temp_activity_root("t8-brain");
+        fs::create_dir_all(only_brain.join("brain")).unwrap();
+        assert_eq!(detect_activity_mtime_in(&only_brain), None);
+
+        fs::remove_dir_all(empty).unwrap();
+        fs::remove_dir_all(only_conv).unwrap();
+        fs::remove_dir_all(only_brain).unwrap();
+    }
+
+    // T9
+    #[test]
+    fn activity_wal_disappearance_does_not_retrigger() {
+        let root = temp_activity_root("t9");
+        let t0 = past_time(200);
+        let t1 = past_time(150);
+        let t2 = past_time(100);
+        let t3 = past_time(50);
+
+        let wal_path = root.join("conversations").join("s1.db-wal");
+        write_file_with_mtime(&root.join("conversations").join("s1.db"), b"db", t1);
+        write_file_with_mtime(&transcript_path(&root, "s1"), b"tr", t1);
+        write_file_with_mtime(&wal_path, b"wal", t2);
+
+        let start = Instant::now();
+        let mut sched = ActivityRefreshScheduler::with_seed(11);
+        sched.on_host_started(start, 1_000, Some(t0));
+
+        // First observation sees WAL = t2 -> schedules refresh.
+        let detected = detect_activity_mtime_in(&root);
+        assert_eq!(detected, Some(t2));
+        assert!(sched.observe_activity(start + Duration::from_secs(10), detected));
+
+        // WAL disappears (checkpointed); detector falls back to transcript = t1 < t2 -> must NOT retrigger.
+        fs::remove_file(&wal_path).unwrap();
+        let after_delete = detect_activity_mtime_in(&root);
+        assert_eq!(after_delete, Some(t1));
+        assert!(!sched.observe_activity(start + Duration::from_secs(20), after_delete));
+
+        // New activity creates WAL = t3 > t2 -> triggers again.
+        write_file_with_mtime(&wal_path, b"wal-new", t3);
+        let after_new = detect_activity_mtime_in(&root);
+        assert_eq!(after_new, Some(t3));
+        assert!(sched.observe_activity(start + Duration::from_secs(30), after_new));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // T10
+    #[test]
+    fn activity_skips_directory_named_like_signal_files() {
+        let root = temp_activity_root("t10");
+        fs::create_dir_all(root.join("conversations").join("x.db-wal")).unwrap();
+        write_file_with_mtime(&root.join("conversations").join("y.db"), b"db", past_time(20));
+        fs::create_dir_all(transcript_path(&root, "y")).unwrap();
+        write_file_with_mtime(&root.join("conversations").join("z.db"), b"db", past_time(10));
+        write_file_with_mtime(&root.join("brain").join("z"), b"not-a-dir", past_time(10));
+
+        assert_eq!(detect_activity_mtime_in(&root), None);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // T11
+    #[test]
+    fn activity_probe_includes_wal_sessions_beyond_top_k() {
+        let root = temp_activity_root("t11");
+        // Create K + 5 newer .db files (without transcripts) to fill Top-K.
+        for i in 0..(TRANSCRIPT_PROBE_TOP_K + 5) {
+            let db_time = past_time(50 + i as u64);
+            write_file_with_mtime(
+                &root.join("conversations").join(format!("newer-{i:02}.db")),
+                b"db",
+                db_time,
+            );
+        }
+        // Older session outside Top-K by .db mtime, but has a non-empty WAL and the newest transcript.
+        let t_old_db = past_time(1000);
+        let t_wal = past_time(30);
+        let t_transcript = past_time(10);
+        write_file_with_mtime(&root.join("conversations").join("older.db"), b"db", t_old_db);
+        write_file_with_mtime(&root.join("conversations").join("older.db-wal"), b"wal", t_wal);
+        write_file_with_mtime(&transcript_path(&root, "older"), b"tr", t_transcript);
+
+        assert_eq!(detect_activity_mtime_in(&root), Some(t_transcript));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // T12
+    #[test]
+    fn activity_probe_top_k_covers_recently_closed_sessions() {
+        let root = temp_activity_root("t12");
+        // Closed session (no WAL) with .db inside Top-K and latest transcript.
+        let t_db = past_time(15);
+        let t_transcript = past_time(45);
+        write_file_with_mtime(&root.join("conversations").join("closed.db"), b"db", t_db);
+        write_file_with_mtime(&transcript_path(&root, "closed"), b"tr", t_transcript);
+        for i in 0..5 {
+            write_file_with_mtime(
+                &root.join("conversations").join(format!("older-{i}.db")),
+                b"db",
+                past_time(100 + i * 10),
+            );
+        }
+
+        assert_eq!(detect_activity_mtime_in(&root), Some(t_transcript));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // T13
+    #[test]
+    fn activity_ignores_future_mtime() {
+        let root = temp_activity_root("t13");
+        let future = SystemTime::now() + Duration::from_secs(3600);
+        let valid = past_time(30);
+        write_file_with_mtime(&root.join("conversations").join("s1.db"), b"db", valid);
+        write_file_with_mtime(&transcript_path(&root, "s1"), b"future-tr", future);
+        assert_eq!(detect_activity_mtime_in(&root), None);
+
+        // Valid WAL alongside future transcript still returns the valid WAL timestamp.
+        write_file_with_mtime(&root.join("conversations").join("s1.db-wal"), b"wal", valid);
+        assert_eq!(detect_activity_mtime_in(&root), Some(valid));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // T14
+    #[test]
+    fn scheduler_none_baseline_then_first_activity_schedules() {
+        let start = Instant::now();
+        let t1 = past_time(10);
+        let mut sched = ActivityRefreshScheduler::with_seed(55);
+        sched.on_host_started(start, 1_000, None);
+        sched.observe_quota_updated_at(Some(1_000));
+
+        assert!(sched.observe_activity(start + Duration::from_secs(5), Some(t1)));
+        let due =
+            start + Duration::from_secs(ACTIVITY_COOLDOWN_MAX_SECS + ACTIVITY_BUFFER_MAX_SECS);
+        assert!(sched.should_trigger_activity_refresh(due));
     }
 
     #[test]
@@ -464,7 +792,7 @@ mod tests {
         assert!(!sched.should_trigger_activity_refresh(start + Duration::from_secs(29)));
 
         // At 30s post-start: fallback unlocks TUI readiness and manual refresh works.
-        let at_30s = start + Duration::from_secs(MANUAL_REFRESH_MIN_COOLDOWN_SECS);
+        let at_30s = start + Duration::from_secs(TUI_READY_FALLBACK_SECS);
         assert!(sched.is_tui_ready(at_30s));
         assert!(sched.can_trigger_manual_refresh(at_30s));
         assert!(!sched.record_refresh_triggered(at_30s, observed_updated_at));
