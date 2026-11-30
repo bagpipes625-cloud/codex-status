@@ -2,6 +2,16 @@
 
 All notable changes to CodexStatus are documented here.
 
+## [0.6.27] - 2026-11-30
+
+- Fix continuous Orca multi-agent activity starving automatic `/usage` refreshes in `ActivityRefreshScheduler`: anchor the random `15–45s` post-activity buffer on the first observed activity (`existing.max(earliest)`) instead of pushing `pending_due_at` out indefinitely on every subsequent event.
+- Split the `/usage` defensive clear sequence in `src/gemini/host.rs` into two separate PTY writes (`\x1b`, randomized `60–120 ms` pause, then `\x15`) so terminals never coalesce `Esc` + `Ctrl+U` into `Alt+Ctrl+U`.
+- Gate manual `/usage` keystroke dispatch behind TUI readiness (`agy-quota.json` `updated_at >= host_started_unix`), preventing premature keystrokes from entering the console input buffer while `agy` is still booting.
+- Fix unresponsive state stickiness and card blanking: unconditionally clear the 3-strike unresponsive counter and warning whenever `agy-quota.json`'s `updated_at` advances (even after `pending_baseline` was consumed), and preserve the existing valid quota snapshot on the card while showing the red `离线` / `Offline` header presence.
+- Eliminate the up-to-30s `--` boundary flicker when a live Gemini/Claude window crosses `resets_at` by rolling expired live windows immediately to `100% / 未使用` before flyout painting, tray updates, and Claude summary rendering.
+- Prevent fallback fatal error `MessageBoxW` dialogs from being hidden after self-update restarts by removing `STARTF_USESHOWWINDOW + SW_HIDE` from `src/updater.rs` (keeping `CREATE_NO_WINDOW`, `bInheritHandles = false`, and safe `CreateProcessW` argument quoting for this GUI-subsystem binary) and adding `MB_SETFOREGROUND` to both `updater.rs` and `ui.rs` error dialogs.
+- Clean up minor duplication and dead code: unify xorshift64 jitter RNG into `winutil::JitterRng`, remove unused `GeminiHost::restart` (eliminating the last `#[allow(dead_code)]`), drop redundant `CODEX_STATUS_BRIDGE_EXE` / `CODEX_STATUS_QUOTA_PATH` child environment variables, and update the `src/gemini/host.rs` module doc comment.
+
 ## [0.6.26] - 2026-11-30
 
 - Restore and polish Gemini refresh button (`⟳`) rotation animation feedback: animate continuously while the built-in `agy` host is starting or awaiting a `/usage` quota update (stopping smoothly once `agy-quota.json` advances or the sync window expires), and give a brief 600 ms pulse animation when clicking refresh during the 30-second manual cooldown so clicks never feel unresponsive.
