@@ -2,7 +2,7 @@
 
 All notable changes to CodexStatus are documented here.
 
-## [0.6.25] - Unreleased
+## [0.6.25] - 2026-11-30
 
 - Replace the ineffective 120-second `ResizePseudoConsole` keep-alive polling in the hidden ConPTY `agy.exe` host with an Orca conversation-activity-driven and manual built-in `/usage` refresh (`\x1b\x15` → randomized `50–150 ms` per-character `/usage` → `100–300 ms` delay → `\r` → `3–8 s` randomized dwell → `\x1b`, zero LLM tokens) that triggers `agy`'s native `doRefreshQuota` and updates `agy-quota.json` via `statusLine`, using a thread-safe mutex-guarded PTY stdin handle with in-flight coalescing and cancellation on shutdown.
 - Add `ActivityRefreshScheduler` with zero unattended idle heartbeats, pure metadata-only observation of `%USERPROFILE%\.gemini\antigravity-cli\` conversation activity files (`conversation_summaries.db-wal`, `conversation_summaries.db`, `jetbox_summaries_proto.pb`), randomized `15–45s` post-activity buffer, randomized `8–14 min` cooldown, and `30s` minimum manual refresh cooldown (aligned with the bridge write throttle).
