@@ -68,6 +68,10 @@ impl HeadlessFetchError {
     pub fn is_sign_in_required(&self) -> bool {
         matches!(self, Self::SignInRequired)
     }
+
+    pub fn is_timed_out(&self) -> bool {
+        matches!(self, Self::TimedOut)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -288,10 +292,14 @@ fn run_isolated_agy(
     max_output_bytes: usize,
 ) -> Result<CapturedCommandOutput, HeadlessFetchError> {
     let mut cmd = Command::new(agy_exe);
-    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.args(args)
+        .current_dir(std::env::temp_dir())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     configure_agy_command_env(&mut cmd);
 
-    let mut isolated = IsolatedChild::spawn(&mut cmd).map_err(|err| match err {
+    let mut isolated = IsolatedChild::spawn_single_process(&mut cmd).map_err(|err| match err {
         ProcessError::Spawn(io_err) => HeadlessFetchError::Execution(io_err.to_string()),
         ProcessError::Isolation(msg) => HeadlessFetchError::Execution(msg),
     })?;
@@ -360,6 +368,9 @@ pub fn parse_headless_usage_output(
     let stderr_text = String::from_utf8_lossy(stderr);
 
     let envelope = extract_json_envelope(&stdout_text);
+    let envelope_is_success = envelope
+        .as_ref()
+        .is_some_and(|v| v.get("status").and_then(Value::as_str) == Some("SUCCESS"));
 
     if let Some(ref value) = envelope {
         if envelope_indicates_model_turn(value) {
@@ -370,7 +381,7 @@ pub fn parse_headless_usage_output(
         }
     }
 
-    if text_indicates_sign_in_required(&stderr_text)
+    if (!envelope_is_success && text_indicates_sign_in_required(&stderr_text))
         || (envelope.is_none() && text_indicates_sign_in_required(&stdout_text))
     {
         return Err(HeadlessFetchError::SignInRequired);
@@ -547,13 +558,15 @@ pub(crate) fn envelope_indicates_model_turn(value: &Value) -> bool {
 }
 
 fn envelope_indicates_sign_in_required(value: &Value) -> bool {
+    if value.get("status").and_then(Value::as_str) == Some("SUCCESS") {
+        return false;
+    }
     if let Some(detail) = extract_envelope_error_detail(value)
         && text_indicates_sign_in_required(&detail)
     {
         return true;
     }
-    if value.get("status").and_then(Value::as_str) != Some("SUCCESS")
-        && let Some(response) = value.get("response").and_then(Value::as_str)
+    if let Some(response) = value.get("response").and_then(Value::as_str)
         && text_indicates_sign_in_required(response)
     {
         return true;
@@ -591,12 +604,11 @@ fn text_indicates_sign_in_required(text: &str) -> bool {
         "please log in",
         "please login",
         "interactive login",
-        "authenticate",
+        "not authenticated",
         "unauthenticated",
         "authentication required",
         "open your browser",
         "browser login",
-        "oauth",
         "no credentials",
         "credentials expired",
     ]
@@ -973,6 +985,27 @@ mod tests {
         let err = parse_headless_usage_output(envelope_err.as_bytes(), b"", false, 1_796_000_000)
             .unwrap_err();
         assert_eq!(err, HeadlessFetchError::SignInRequired);
+    }
+
+    #[test]
+    fn success_envelope_is_not_overridden_by_auth_info_in_stderr() {
+        let payload = sample_headless_envelope();
+        let stderr = b"Authenticated as user@example.com\nUsing cached OAuth credentials\n";
+        let record =
+            parse_headless_usage_output(payload.as_bytes(), stderr, true, 1_796_000_000).unwrap();
+        assert_eq!(record.quota.len(), 4);
+        assert!((record.quota["gemini-5h"].remaining_fraction - 0.98156).abs() < 1e-6);
+    }
+
+    #[test]
+    fn success_envelope_with_message_field_parses_normally() {
+        let mut value: Value = serde_json::from_str(&sample_headless_envelope()).unwrap();
+        value["message"] = json!("Signed in with cached OAuth credentials");
+        let payload = value.to_string();
+        let record =
+            parse_headless_usage_output(payload.as_bytes(), b"", true, 1_796_000_000).unwrap();
+        assert_eq!(record.quota.len(), 4);
+        assert!((record.quota["gemini-weekly"].remaining_fraction - 0.96189).abs() < 1e-6);
     }
 
     #[test]

@@ -4,6 +4,7 @@ use crate::winutil::wide0;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, Write};
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -12,8 +13,8 @@ use windows::Win32::Foundation::{
     ERROR_UNABLE_TO_REMOVE_REPLACED,
 };
 use windows::Win32::Storage::FileSystem::{
-    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, REPLACEFILE_WRITE_THROUGH,
-    ReplaceFileW,
+    FILE_ATTRIBUTE_REPARSE_POINT, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    REPLACEFILE_WRITE_THROUGH, ReplaceFileW,
 };
 use windows::core::{HRESULT, PCWSTR};
 
@@ -187,14 +188,21 @@ impl AppStore {
 
     /// Best-effort cleanup of obsolete ConPTY/statusLine files left by v0.6.32 and earlier.
     /// Never removes user data (`agy-quota.json`, `settings.json`, `usage-history.json`,
-    /// `snapshot.json`, `tray-errors.log`) or a non-empty `agy-workspace/`.
+    /// `snapshot.json`, `tray-errors.log`), a non-empty `agy-workspace/`, or files through a
+    /// symlink/junction reparse point.
     pub fn cleanup_legacy_agy_host_files(&self) {
         let _ = fs::remove_file(self.directory.join("agy-statusline-settings.json"));
         let _ = fs::remove_file(self.directory.join("bridge.cmd"));
         let workspace = self.directory.join("agy-workspace");
-        let _ = fs::remove_file(workspace.join("bridge.cmd"));
-        // Only removes `agy-workspace` if it is completely empty.
-        let _ = fs::remove_dir(&workspace);
+        if let Ok(meta) = fs::symlink_metadata(&workspace)
+            && meta.file_type().is_dir()
+            && !meta.file_type().is_symlink()
+            && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0
+        {
+            let _ = fs::remove_file(workspace.join("bridge.cmd"));
+            // Only removes `agy-workspace` if it is completely empty.
+            let _ = fs::remove_dir(&workspace);
+        }
     }
 
     pub fn append_tray_error(&self, entry: &str) -> io::Result<()> {

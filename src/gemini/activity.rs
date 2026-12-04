@@ -10,6 +10,7 @@ pub const ACTIVITY_COOLDOWN_MIN_SECS: u64 = 8 * 60;
 pub const ACTIVITY_COOLDOWN_MAX_SECS: u64 = 14 * 60;
 pub const MANUAL_REFRESH_MIN_COOLDOWN_SECS: u64 = 30;
 const FAILURE_BACKOFF_SECS: [u64; 3] = [60, 180, 300];
+const MAX_CONSECUTIVE_FAILURES_BEFORE_HOLD: u8 = 3;
 
 const TRANSCRIPT_PROBE_TOP_K: usize = 16;
 
@@ -250,14 +251,15 @@ impl ActivityRefreshScheduler {
         self.sync_activity_baseline(current_activity);
     }
 
-    /// Marks the in-flight headless fetch as failed, optionally activating `sign_in_hold` and
-    /// setting exponential failure backoff.
-    pub fn record_fetch_failed(&mut self, now: Instant, sign_in_required: bool) {
+    /// Marks the in-flight headless fetch as failed, optionally activating `sign_in_hold`
+    /// (for interactive sign-in, timeouts, or 3+ consecutive failures) and setting exponential
+    /// failure backoff.
+    pub fn record_fetch_failed(&mut self, now: Instant, hold_auto_refresh: bool) {
         self.in_flight = false;
-        if sign_in_required {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if hold_auto_refresh || self.consecutive_failures >= MAX_CONSECUTIVE_FAILURES_BEFORE_HOLD {
             self.sign_in_hold = true;
         }
-        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
         let idx = usize::from(self.consecutive_failures.saturating_sub(1))
             .min(FAILURE_BACKOFF_SECS.len() - 1);
         self.backoff_until = Some(now + Duration::from_secs(FAILURE_BACKOFF_SECS[idx]));
@@ -750,5 +752,80 @@ mod tests {
         assert!(sched.should_trigger_activity_refresh(
             after_cd + Duration::from_secs(5 + ACTIVITY_BUFFER_MAX_SECS),
         ));
+    }
+
+    #[test]
+    fn failed_fetch_baseline_sync_prevents_self_trigger_on_same_mtime() {
+        let start = Instant::now();
+        let t0 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let t_fail_write = t0 + Duration::from_secs(30);
+        let mut sched = ActivityRefreshScheduler::with_seed(101);
+        sched.on_initialized(Some(t0));
+
+        sched.record_fetch_started(start);
+        // Simulate a failed fetch that produced WAL/transcript writes at `t_fail_write`,
+        // followed by baseline sync on the failure path.
+        sched.record_fetch_failed(start + Duration::from_secs(5), false);
+        sched.sync_activity_baseline(Some(t_fail_write));
+
+        let later = start + Duration::from_secs(ACTIVITY_COOLDOWN_MAX_SECS + 120);
+        assert!(!sched.observe_activity(later, Some(t_fail_write)));
+        assert!(!sched.should_trigger_activity_refresh(later + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn three_consecutive_failures_or_single_timeout_hold_auto_and_expand_until_manual_success() {
+        let start = Instant::now();
+        let t0 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let t1 = t0 + Duration::from_secs(100);
+        let t2 = t0 + Duration::from_secs(200);
+        let mut sched = ActivityRefreshScheduler::with_seed(202);
+        sched.on_initialized(Some(t0));
+
+        // 1st and 2nd non-hold failures do not engage hold yet.
+        for i in 0_u64..2 {
+            let t = start + Duration::from_secs(i * 400);
+            sched.record_fetch_started(t);
+            sched.record_fetch_failed(t + Duration::from_secs(5), false);
+            assert!(!sched.is_sign_in_hold());
+        }
+
+        // 3rd consecutive failure engages hold -> blocks both auto and expand refreshes.
+        let third = start + Duration::from_secs(800);
+        sched.record_fetch_started(third);
+        sched.record_fetch_failed(third + Duration::from_secs(5), false);
+        assert_eq!(sched.consecutive_failures(), 3);
+        assert!(sched.is_sign_in_hold());
+
+        let later = third + Duration::from_secs(3600);
+        assert!(sched.observe_activity(later, Some(t1)));
+        assert!(!sched.should_trigger_activity_refresh(later + Duration::from_secs(60)));
+        assert!(!sched.can_trigger_expand_refresh(later + Duration::from_secs(60)));
+
+        // Manual refresh succeeds -> clears hold and resumes normal expand/auto behavior.
+        assert!(sched.can_trigger_manual_refresh(later));
+        sched.record_fetch_started(later);
+        sched.record_fetch_succeeded(Some(t1));
+        assert!(!sched.is_sign_in_hold());
+        assert_eq!(sched.consecutive_failures(), 0);
+        assert!(sched.can_trigger_expand_refresh(later + Duration::from_secs(30)));
+
+        // A single timeout (hold_auto_refresh = true) immediately pauses auto and expand.
+        let timeout_start = later + Duration::from_secs(1000);
+        sched.record_fetch_started(timeout_start);
+        sched.record_fetch_failed(timeout_start + Duration::from_secs(28), true);
+        assert!(sched.is_sign_in_hold());
+
+        let much_later = timeout_start + Duration::from_secs(3600);
+        assert!(sched.observe_activity(much_later, Some(t2)));
+        assert!(!sched.should_trigger_activity_refresh(much_later + Duration::from_secs(60)));
+        assert!(!sched.can_trigger_expand_refresh(much_later + Duration::from_secs(60)));
+
+        // Manual refresh succeeds -> clears timeout hold.
+        assert!(sched.can_trigger_manual_refresh(much_later));
+        sched.record_fetch_started(much_later);
+        sched.record_fetch_succeeded(Some(t2));
+        assert!(!sched.is_sign_in_hold());
+        assert!(sched.can_trigger_expand_refresh(much_later + Duration::from_secs(30)));
     }
 }

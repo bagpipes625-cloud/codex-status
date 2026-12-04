@@ -173,9 +173,11 @@ impl AppState {
                 ));
             }
             Err(error) => {
-                let sign_in_required = error.is_sign_in_required();
+                let pause_auto_refresh = error.is_sign_in_required() || error.is_timed_out();
                 self.gemini_last_error = Some(error.clone());
-                self.gemini_scheduler.record_fetch_failed(Instant::now(), sign_in_required);
+                self.gemini_scheduler.record_fetch_failed(Instant::now(), pause_auto_refresh);
+                self.gemini_scheduler
+                    .sync_activity_baseline(crate::gemini::detect_agy_activity_mtime());
                 if self.slot(ProviderKind::Gemini).display.snapshot.is_none() {
                     self.finish_refresh(RefreshOutcome::unscoped_error(
                         ProviderKind::Gemini,

@@ -267,10 +267,12 @@ fn provider_index(provider: ProviderKind) -> usize {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum LaunchMode {
     Normal,
     Background,
     ApplyUpdate { parent_pid: u32, target: PathBuf },
+    LegacyStatuslineBridge,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -371,6 +373,9 @@ struct AppState {
 pub fn run() -> Result<(), AppError> {
     diagnostic("run:enter");
     let launch_mode = parse_arguments()?;
+    if matches!(launch_mode, LaunchMode::LegacyStatuslineBridge) {
+        return Ok(());
+    }
     if let LaunchMode::ApplyUpdate { parent_pid, target } = launch_mode {
         updater::apply_update_silently(parent_pid, &target);
         return Ok(());
@@ -583,7 +588,14 @@ pub fn run() -> Result<(), AppError> {
 
 fn parse_arguments() -> Result<LaunchMode, AppError> {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
-    match arguments.as_slice() {
+    parse_arguments_from(&arguments)
+}
+
+fn parse_arguments_from(arguments: &[std::ffi::OsString]) -> Result<LaunchMode, AppError> {
+    if arguments.iter().any(|argument| argument == "--statusline-bridge") {
+        return Ok(LaunchMode::LegacyStatuslineBridge);
+    }
+    match arguments {
         [] => Ok(LaunchMode::Normal),
         [argument] if argument == "--background" => Ok(LaunchMode::Background),
         [mode, parent_pid, target] if mode == "--apply-update" => {
@@ -1880,5 +1892,18 @@ mod tests {
         fresh.snapshot.as_mut().unwrap().fetched_at = 1_000;
         assert!(!should_refresh_after_resume(&fresh, 1_200, 5));
         assert!(should_refresh_after_resume(&fresh, 1_300, 5));
+    }
+
+    #[test]
+    fn retired_statusline_bridge_argument_exits_silently() {
+        let args = vec![
+            std::ffi::OsString::from("--statusline-bridge"),
+            std::ffi::OsString::from(r"C:\Temp\agy-quota.json"),
+        ];
+        assert_eq!(parse_arguments_from(&args).unwrap(), LaunchMode::LegacyStatuslineBridge);
+        assert_eq!(
+            parse_arguments_from(&[std::ffi::OsString::from("--statusline-bridge")]).unwrap(),
+            LaunchMode::LegacyStatuslineBridge
+        );
     }
 }
