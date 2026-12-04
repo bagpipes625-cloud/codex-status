@@ -178,15 +178,12 @@ impl AppState {
             let _ = InvalidateRect(Some(self.flyout), None, false);
         }
         if next == ProviderKind::Gemini {
-            if self.settings.gemini_host_enabled {
-                self.request_start_gemini_host(false);
-            }
-            self.refresh_gemini_local(false);
+            self.gemini_scheduler.on_initialized(crate::gemini::detect_agy_activity_mtime());
+            self.refresh_gemini(false);
             self.sync_settings_window();
             return;
         }
-        // Built-in agy only runs in Gemini mode: stop it immediately when switching back to Codex.
-        self.stop_gemini_host_async();
+        self.gemini_scheduler.clear_pending_activity();
         let stale = self.active_slot().display.snapshot.as_ref().is_none_or(|snapshot| {
             let max_age = i64::from(self.settings.refresh_minutes).saturating_mul(60);
             Utc::now().timestamp().saturating_sub(snapshot.fetched_at) >= max_age

@@ -105,10 +105,9 @@ pub(super) struct ExpandRefreshContext {
     pub(super) last_refresh_attempt: Option<Instant>,
     pub(super) codex_refreshing: bool,
     pub(super) reset_panel_busy: bool,
-    pub(super) gemini_host_running: bool,
-    pub(super) gemini_pending_sync: bool,
-    pub(super) gemini_unresponsive: bool,
-    pub(super) gemini_can_manual_refresh: bool,
+    pub(super) gemini_in_flight: bool,
+    pub(super) gemini_sign_in_hold: bool,
+    pub(super) gemini_can_expand_refresh: bool,
 }
 
 pub(super) fn expand_refresh_interval_elapsed(
@@ -154,11 +153,7 @@ pub(super) fn decide_expand_refresh(ctx: &ExpandRefreshContext) -> ExpandRefresh
             }
         }
         ProviderKind::Gemini => {
-            if !ctx.gemini_host_running
-                || ctx.gemini_pending_sync
-                || ctx.gemini_unresponsive
-                || !ctx.gemini_can_manual_refresh
-            {
+            if ctx.gemini_in_flight || ctx.gemini_sign_in_hold || !ctx.gemini_can_expand_refresh {
                 ExpandRefreshAction::Skip
             } else {
                 ExpandRefreshAction::TriggerGemini
@@ -420,8 +415,10 @@ impl AppState {
         self.theme = ui::detect_theme(&self.settings.theme);
         ui::configure_flyout(self.flyout, self.theme);
         self.position_flyout(true);
-        if self.settings.provider == ProviderKind::Gemini {
-            self.poll_gemini_local_file(false);
+        if self.settings.provider == ProviderKind::Gemini
+            && self.roll_gemini_live_expired_windows(Utc::now().timestamp())
+        {
+            let _ = self.update_tray(false);
         }
         self.maybe_trigger_expand_refresh(was_visible);
         if self.is_active_refresh_animating(Instant::now())
@@ -438,15 +435,11 @@ impl AppState {
         let (
             last_updated_at,
             last_refresh_attempt,
-            gemini_host_running,
-            gemini_pending_sync,
-            gemini_unresponsive,
-            gemini_can_manual_refresh,
+            gemini_in_flight,
+            gemini_sign_in_hold,
+            gemini_can_expand_refresh,
         ) = match provider {
             ProviderKind::Gemini => {
-                if !was_visible && self.settings.refresh_on_expand_enabled {
-                    self.observe_gemini_quota_for_expand();
-                }
                 let slot = self.slot(ProviderKind::Gemini);
                 let updated = slot
                     .display
@@ -455,17 +448,16 @@ impl AppState {
                     .map(|s| s.fetched_at)
                     .or(self.gemini_last_updated_at);
                 let attempt = slot.last_refresh_attempt;
-                let running = self.gemini_host_running();
-                let pending = self.gemini_scheduler.has_pending_sync();
-                let unresponsive = self.gemini_scheduler.is_unresponsive();
-                let can_manual = self.gemini_scheduler.can_trigger_manual_refresh(now_instant);
-                (updated, attempt, running, pending, unresponsive, can_manual)
+                let in_flight = self.gemini_scheduler.is_in_flight();
+                let sign_in_hold = self.gemini_scheduler.is_sign_in_hold();
+                let can_expand = self.gemini_scheduler.can_trigger_expand_refresh(now_instant);
+                (updated, attempt, in_flight, sign_in_hold, can_expand)
             }
             ProviderKind::Codex => {
                 let slot = self.slot(ProviderKind::Codex);
                 let updated = slot.display.snapshot.as_ref().map(|s| s.fetched_at);
                 let attempt = slot.last_refresh_attempt;
-                (updated, attempt, false, false, false, false)
+                (updated, attempt, false, false, false)
             }
         };
 
@@ -480,10 +472,9 @@ impl AppState {
             last_refresh_attempt,
             codex_refreshing: self.slot(ProviderKind::Codex).refreshing,
             reset_panel_busy: self.reset_panel.busy,
-            gemini_host_running,
-            gemini_pending_sync,
-            gemini_unresponsive,
-            gemini_can_manual_refresh,
+            gemini_in_flight,
+            gemini_sign_in_hold,
+            gemini_can_expand_refresh,
         };
 
         match decide_expand_refresh(&ctx) {
@@ -655,10 +646,9 @@ mod tests {
             last_refresh_attempt: None,
             codex_refreshing: false,
             reset_panel_busy: false,
-            gemini_host_running: true,
-            gemini_pending_sync: false,
-            gemini_unresponsive: false,
-            gemini_can_manual_refresh: true,
+            gemini_in_flight: false,
+            gemini_sign_in_hold: false,
+            gemini_can_expand_refresh: true,
         }
     }
 
@@ -777,33 +767,25 @@ mod tests {
             },
             // Gemini branches.
             Case {
-                name: "gemini host offline skips",
+                name: "gemini in-flight fetch skips",
                 ctx: ExpandRefreshContext {
-                    gemini_host_running: false,
+                    gemini_in_flight: true,
                     ..base_expand_context(ProviderKind::Gemini, now_unix, now_instant)
                 },
                 expected: ExpandRefreshAction::Skip,
             },
             Case {
-                name: "gemini pending sync skips",
+                name: "gemini sign-in hold skips",
                 ctx: ExpandRefreshContext {
-                    gemini_pending_sync: true,
+                    gemini_sign_in_hold: true,
                     ..base_expand_context(ProviderKind::Gemini, now_unix, now_instant)
                 },
                 expected: ExpandRefreshAction::Skip,
             },
             Case {
-                name: "gemini unresponsive skips (P2-3)",
+                name: "gemini 30s cooldown or failure backoff active skips",
                 ctx: ExpandRefreshContext {
-                    gemini_unresponsive: true,
-                    ..base_expand_context(ProviderKind::Gemini, now_unix, now_instant)
-                },
-                expected: ExpandRefreshAction::Skip,
-            },
-            Case {
-                name: "gemini tui not ready or 30s cooldown active skips",
-                ctx: ExpandRefreshContext {
-                    gemini_can_manual_refresh: false,
+                    gemini_can_expand_refresh: false,
                     ..base_expand_context(ProviderKind::Gemini, now_unix, now_instant)
                 },
                 expected: ExpandRefreshAction::Skip,
@@ -893,9 +875,9 @@ mod tests {
     #[test]
     fn gemini_expand_refresh_integrates_with_activity_scheduler_gates() {
         let start = Instant::now();
-        let host_started_unix = 1_796_000_000_i64;
+        let base_unix = 1_796_000_000_i64;
         let mut sched = crate::gemini::ActivityRefreshScheduler::with_seed(42);
-        sched.on_host_started(start, host_started_unix, None);
+        sched.on_initialized(None);
 
         let build = |now_instant: Instant,
                      now_unix: i64,
@@ -913,78 +895,55 @@ mod tests {
                 last_refresh_attempt: last_attempt,
                 codex_refreshing: false,
                 reset_panel_busy: false,
-                gemini_host_running: true,
-                gemini_pending_sync: sched.has_pending_sync(),
-                gemini_unresponsive: sched.is_unresponsive(),
-                gemini_can_manual_refresh: sched.can_trigger_manual_refresh(now_instant),
+                gemini_in_flight: sched.is_in_flight(),
+                gemini_sign_in_hold: sched.is_sign_in_hold(),
+                gemini_can_expand_refresh: sched.can_trigger_expand_refresh(now_instant),
             }
         };
 
-        // 1. Before TUI ready / 30s manual cooldown -> Skip.
-        let t_10s = start + Duration::from_secs(10);
+        // 1. Fresh scheduler with stale snapshot -> TriggerGemini.
         assert_eq!(
-            decide_expand_refresh(&build(t_10s, host_started_unix + 10, None, None, &sched)),
-            ExpandRefreshAction::Skip
-        );
-
-        // 2. First frame arrives + 30s cooldown passes + old snapshot -> TriggerGemini.
-        sched.observe_quota_updated_at(Some(host_started_unix));
-        let t_30s = start + Duration::from_secs(30);
-        assert_eq!(
-            decide_expand_refresh(&build(
-                t_30s,
-                host_started_unix + 300,
-                Some(host_started_unix),
-                None,
-                &sched
-            )),
+            decide_expand_refresh(&build(start, base_unix + 300, Some(base_unix), None, &sched)),
             ExpandRefreshAction::TriggerGemini
         );
 
-        // 3. While pending sync -> Skip.
-        sched.record_refresh_triggered(t_30s, Some(host_started_unix));
+        // 2. While fetch is in flight -> Skip.
+        sched.record_fetch_started(start);
         assert_eq!(
             decide_expand_refresh(&build(
-                t_30s + Duration::from_secs(301),
-                host_started_unix + 601,
-                Some(host_started_unix),
-                Some(t_30s),
+                start + Duration::from_secs(301),
+                base_unix + 601,
+                Some(base_unix),
+                Some(start),
                 &sched
             )),
             ExpandRefreshAction::Skip
         );
 
-        // 4. Drive into 3-strike unresponsive -> Skip even after interval elapses.
-        sched.record_sync_window_expired(Some(host_started_unix));
-        let t2 = t_30s + Duration::from_secs(40);
-        sched.record_refresh_triggered(t2, Some(host_started_unix));
-        sched.record_sync_window_expired(Some(host_started_unix));
-        let t3 = t2 + Duration::from_secs(40);
-        sched.record_refresh_triggered(t3, Some(host_started_unix));
-        sched.record_sync_window_expired(Some(host_started_unix));
-        assert!(sched.is_unresponsive());
-
-        let t_later = t3 + Duration::from_secs(600);
+        // 3. Sign-in hold blocks expand refresh even after long interval.
+        sched.record_fetch_failed(start + Duration::from_secs(2), true);
+        let t_later = start + Duration::from_secs(600);
         assert_eq!(
             decide_expand_refresh(&build(
                 t_later,
-                host_started_unix + 1_000,
-                Some(host_started_unix),
-                Some(t3),
+                base_unix + 1_000,
+                Some(base_unix),
+                Some(start),
                 &sched
             )),
             ExpandRefreshAction::Skip
         );
 
-        // 5. Passive recovery clears unresponsive; once interval elapses, TriggerGemini resumes.
-        sched.observe_quota_updated_at(Some(host_started_unix + 500));
-        assert!(!sched.is_unresponsive());
+        // 4. Manual retry succeeds -> clears sign-in hold; once interval elapses, TriggerGemini resumes.
+        sched.record_fetch_started(t_later);
+        sched.record_fetch_succeeded(None);
+        let t_after_interval = t_later + Duration::from_secs(300);
         assert_eq!(
             decide_expand_refresh(&build(
-                t_later,
-                host_started_unix + 1_000,
-                Some(host_started_unix + 500),
-                Some(t3),
+                t_after_interval,
+                base_unix + 1_300,
+                Some(base_unix + 1_000),
+                Some(t_later),
                 &sched
             )),
             ExpandRefreshAction::TriggerGemini

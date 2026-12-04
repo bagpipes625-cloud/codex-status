@@ -52,7 +52,7 @@ mod settings_window;
 mod tray;
 
 use flyout::{HistoryWheelState, pointer_coordinates, standard_back_message, wheel_delta};
-use gemini::{GeminiHostStartOutcome, gemini_refresh_animation_active, should_run_gemini_host};
+use gemini::{GeminiFetchOutcome, gemini_refresh_animation_active};
 use menu::show_context_menu;
 use tray::TrayQuotaState;
 
@@ -109,7 +109,7 @@ const WM_PREWARM_FLYOUT: u32 = WM_APP + 6;
 const WM_RESTORE_TRAY: u32 = WM_APP + 7;
 const WM_RECONCILE_DISPLAY: u32 = WM_APP + 8;
 const WM_RECONCILE_FLYOUT: u32 = WM_APP + 9;
-const WM_GEMINI_HOST_STARTED: u32 = WM_APP + 10;
+const WM_GEMINI_FETCH_COMPLETE: u32 = WM_APP + 10;
 
 const TIMER_REFRESH: usize = 1;
 const TIMER_STARTUP: usize = 2;
@@ -117,11 +117,8 @@ const TIMER_CARD: usize = 3;
 const TIMER_FLYOUT_ACTIVATE: usize = 4;
 const TIMER_REFRESH_ANIMATION: usize = 5;
 const TIMER_RESET_RESULT: usize = 6;
-const TIMER_GEMINI_SYNC: usize = 7;
 const REFRESH_ANIMATION_INTERVAL_MS: u32 = 16;
 const RESET_RESULT_POLL_INTERVAL_MS: u32 = 250;
-const GEMINI_FAST_SYNC_INTERVAL_MS: u32 = 2_000;
-const GEMINI_FAST_SYNC_WINDOW: Duration = Duration::from_secs(30);
 const GEMINI_COOLDOWN_PULSE_DURATION: Duration = Duration::from_millis(600);
 
 const HISTORY_SAVE_INTERVAL: Duration = Duration::from_secs(5 * 60);
@@ -341,15 +338,11 @@ struct AppState {
     theme: ui::Theme,
     client: AppServerClient,
     fallback: std::sync::Arc<std::sync::Mutex<crate::refresh::FallbackState>>,
-    gemini_host: Option<crate::gemini::GeminiHost>,
-    gemini_host_starting: bool,
-    gemini_host_start_gen: u64,
-    gemini_host_results: Receiver<GeminiHostStartOutcome>,
-    gemini_host_results_tx: SyncSender<GeminiHostStartOutcome>,
+    gemini_fetch_results: Receiver<GeminiFetchOutcome>,
+    gemini_fetch_results_tx: SyncSender<GeminiFetchOutcome>,
     gemini_scheduler: crate::gemini::ActivityRefreshScheduler,
-    gemini_last_file_stamp: Option<(Option<std::time::SystemTime>, u64)>,
     gemini_last_updated_at: Option<i64>,
-    gemini_fast_sync_until: Option<Instant>,
+    gemini_last_error: Option<crate::gemini::HeadlessFetchError>,
     gemini_cooldown_pulse_until: Option<Instant>,
     providers: [ProviderSlot; 2],
     refresh_results: Receiver<RefreshOutcome>,
@@ -455,20 +448,15 @@ pub fn run() -> Result<(), AppError> {
     let (refresh_results_tx, refresh_results) = sync_channel(8);
     let (update_results_tx, update_results) = sync_channel(1);
     let (reset_results_tx, reset_results) = sync_channel(1);
-    let (gemini_host_results_tx, gemini_host_results) = sync_channel(4);
+    let (gemini_fetch_results_tx, gemini_fetch_results) = sync_channel(4);
     let reset_record = store.load_reset_attempt();
     let reset_panel = crate::reset::ResetPanel {
         storage_blocked: reset_record.is_err(),
         pending: reset_record.ok().flatten(),
         ..Default::default()
     };
-    let gemini_host = crate::gemini::AgyHostConfig::from_paths(
-        store.gemini_workspace_dir(),
-        store.gemini_settings_path(),
-        store.gemini_quota_path(),
-    )
-    .ok()
-    .map(crate::gemini::GeminiHost::new);
+    let mut gemini_scheduler = crate::gemini::ActivityRefreshScheduler::new();
+    gemini_scheduler.on_initialized(crate::gemini::detect_agy_activity_mtime());
     let state = Box::new(AppState {
         reset_panel,
         reset_results,
@@ -488,15 +476,11 @@ pub fn run() -> Result<(), AppError> {
         theme,
         client: AppServerClient::new(),
         fallback: Default::default(),
-        gemini_host,
-        gemini_host_starting: false,
-        gemini_host_start_gen: 0,
-        gemini_host_results,
-        gemini_host_results_tx,
-        gemini_scheduler: crate::gemini::ActivityRefreshScheduler::new(),
-        gemini_last_file_stamp: None,
+        gemini_fetch_results,
+        gemini_fetch_results_tx,
+        gemini_scheduler,
         gemini_last_updated_at: None,
-        gemini_fast_sync_until: None,
+        gemini_last_error: None,
         gemini_cooldown_pulse_until: None,
         providers: Default::default(),
         refresh_results,
@@ -541,9 +525,6 @@ pub fn run() -> Result<(), AppError> {
         let state = &mut *raw;
         state.reset_refresh_timer(state.settings.refresh_minutes.saturating_mul(60_000));
         let _ = SetTimer(Some(hwnd), TIMER_CARD, 30_000, None);
-        if should_run_gemini_host(state.settings.provider, state.settings.gemini_host_enabled) {
-            state.request_start_gemini_host(false);
-        }
         if background {
             let _ = SetTimer(Some(hwnd), TIMER_STARTUP, 1_500, None);
         } else {
@@ -758,7 +739,7 @@ unsafe extern "system" fn main_window_proc(
                     state.sync_settings_window();
                     return LRESULT(0);
                 }
-                WM_REFRESH_COMPLETE | WM_UPDATE_COMPLETE | WM_GEMINI_HOST_STARTED => {
+                WM_REFRESH_COMPLETE | WM_UPDATE_COMPLETE | WM_GEMINI_FETCH_COMPLETE => {
                     state.finish_ready_background_work();
                     return LRESULT(0);
                 }
@@ -782,15 +763,11 @@ unsafe extern "system" fn main_window_proc(
                         TIMER_CARD => {
                             state.refresh_time_sensitive_state();
                             if state.settings.provider == ProviderKind::Gemini {
-                                state.poll_gemini_local_file(false);
                                 state.poll_gemini_activity_refresh();
                             }
                             if IsWindowVisible(state.flyout).as_bool() {
                                 let _ = InvalidateRect(Some(state.flyout), None, false);
                             }
-                        }
-                        TIMER_GEMINI_SYNC => {
-                            state.poll_gemini_fast_sync();
                         }
                         TIMER_FLYOUT_ACTIVATE => {
                             let _ = KillTimer(Some(hwnd), TIMER_FLYOUT_ACTIVATE);
@@ -1163,7 +1140,7 @@ impl AppState {
             return;
         }
         if self.settings.provider == ProviderKind::Gemini {
-            self.refresh_gemini_local(force);
+            self.refresh_gemini(force);
             return;
         }
         diagnostic("refresh:start");
@@ -1210,7 +1187,7 @@ impl AppState {
     fn prefetch_other_provider(&mut self, force: bool) {
         let other = self.settings.provider.other();
         if other == ProviderKind::Gemini {
-            // Built-in agy only runs in Gemini mode; skip Gemini reads while in Codex mode.
+            // Headless `agy -p /usage` only runs in Gemini mode; skip Gemini fetches while in Codex mode.
             return;
         }
         let now = Instant::now();
@@ -1276,8 +1253,7 @@ impl AppState {
     pub(super) fn is_active_refresh_animating(&self, now: Instant) -> bool {
         match self.settings.provider {
             ProviderKind::Gemini => gemini_refresh_animation_active(
-                self.gemini_host_starting,
-                self.gemini_scheduler.has_pending_sync(),
+                self.gemini_scheduler.is_in_flight(),
                 self.gemini_cooldown_pulse_until,
                 now,
             ),
@@ -1434,8 +1410,8 @@ impl AppState {
 
     fn finish_ready_background_work(&mut self) {
         self.finish_reset_if_ready();
-        while let Ok(outcome) = self.gemini_host_results.try_recv() {
-            self.finish_gemini_host_start(outcome);
+        while let Ok(outcome) = self.gemini_fetch_results.try_recv() {
+            self.finish_gemini_fetch(outcome);
         }
         while let Ok(outcome) = self.refresh_results.try_recv() {
             self.finish_refresh(outcome);
@@ -1446,7 +1422,7 @@ impl AppState {
     }
 
     pub(super) fn roll_gemini_live_expired_windows(&mut self, now: i64) -> bool {
-        if self.settings.provider != ProviderKind::Gemini || !self.gemini_host_running() {
+        if self.settings.provider != ProviderKind::Gemini {
             return false;
         }
         let display = &mut self.slot_mut(ProviderKind::Gemini).display;
@@ -1501,8 +1477,8 @@ impl AppState {
         self.refresh_time_sensitive_state();
         if self.settings.provider == ProviderKind::Gemini {
             // Pure local check on wake: roll any expired windows locally and re-read
-            // `agy-quota.json` with zero network / `/usage` requests until real activity.
-            self.refresh_gemini_local(false);
+            // `agy-quota.json` with zero headless CLI calls until real activity.
+            self.load_gemini_cached_snapshot();
             return;
         }
         if !self.active_slot().refreshing
@@ -1636,11 +1612,6 @@ impl AppState {
 
     fn cleanup_window_resources(&mut self) {
         self.close_settings_window();
-        self.gemini_host_starting = false;
-        self.gemini_host_start_gen = self.gemini_host_start_gen.wrapping_add(1);
-        if let Some(ref mut host) = self.gemini_host {
-            host.stop();
-        }
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_REFRESH);
             let _ = KillTimer(Some(self.hwnd), TIMER_STARTUP);
@@ -1648,7 +1619,6 @@ impl AppState {
             let _ = KillTimer(Some(self.hwnd), TIMER_FLYOUT_ACTIVATE);
             let _ = KillTimer(Some(self.hwnd), TIMER_REFRESH_ANIMATION);
             let _ = KillTimer(Some(self.hwnd), TIMER_RESET_RESULT);
-            let _ = KillTimer(Some(self.hwnd), TIMER_GEMINI_SYNC);
             if self.tray_added {
                 let data = self.notify_data();
                 let _ = Shell_NotifyIconW(NIM_DELETE, &data);
@@ -1666,43 +1636,48 @@ impl Drop for AppState {
 
 fn friendly_error(error: &str, locale: ui::Locale) -> String {
     let lower = error.to_ascii_lowercase();
-    if lower.contains("built-in agy host is stopped") {
-        return locale
-            .text(
-                "Built-in agy is stopped; start it from Settings…",
-                "内置 agy 已停止，请在「设置…」中启动",
-            )
-            .to_owned();
-    }
-    if lower.contains("waiting for built-in agy initial sync") {
-        return locale
-            .text("Waiting for built-in agy initial sync...", "正在等待内置 agy 首次同步...")
-            .to_owned();
-    }
-    if lower.contains("statusline is unresponsive") {
-        return locale
-            .text(
-                "Built-in agy statusLine is unresponsive; restart it from Settings…",
-                "内置 agy statusLine 无响应，请在「设置…」中重启",
-            )
-            .to_owned();
-    }
-    if lower.contains("built-in agy quota data is stale") {
-        return locale
-            .text(
-                "Built-in agy quota is stale; restart it from Settings…",
-                "内置 agy 数据已过期，请在「设置…」中重启",
-            )
-            .to_owned();
-    }
     if lower.contains("antigravity cli (agy) is not installed") {
         return locale
             .text("Antigravity CLI (agy) is not installed", "未安装 Antigravity CLI (agy)")
             .to_owned();
     }
+    if lower.contains("is too old; upgrade to >=") {
+        return locale
+            .text(
+                "Antigravity CLI is too old; upgrade agy to >= 1.1.11",
+                "Antigravity CLI 版本过低，请升级 agy 至 >= 1.1.11",
+            )
+            .to_owned();
+    }
+    if lower.contains("requires sign-in") {
+        return locale
+            .text(
+                "Sign in to Antigravity CLI (`agy`), then refresh",
+                "请先登录 Antigravity CLI (`agy`)，然后点击刷新",
+            )
+            .to_owned();
+    }
+    if lower.contains("triggered a model turn") {
+        return locale
+            .text(
+                "Antigravity /usage safety check blocked polling; update agy",
+                "Antigravity /usage 触发安全拦截已暂停刷新，请更新 agy",
+            )
+            .to_owned();
+    }
+    if lower.contains("antigravity cli /usage timed out") {
+        return locale
+            .text("Antigravity CLI /usage timed out", "Antigravity CLI 额度查询超时")
+            .to_owned();
+    }
+    if lower.contains("waiting for antigravity quota refresh") {
+        return locale
+            .text("Refreshing Antigravity quota...", "正在获取 Antigravity 额度...")
+            .to_owned();
+    }
     if lower.contains("antigravity") {
         return locale
-            .text("Could not read local Antigravity quota", "无法读取本地 Antigravity 额度")
+            .text("Could not refresh Antigravity quota", "无法获取 Antigravity 额度")
             .to_owned();
     }
     if lower.contains("not installed") || lower.contains("not available on path") {
@@ -1822,17 +1797,17 @@ mod tests {
         );
         assert_eq!(
             friendly_error(
-                "Built-in agy host is stopped; start it from Settings…",
+                "Antigravity CLI requires sign-in; run `agy` to log in, then refresh",
                 ui::Locale::Chinese
             ),
-            "内置 agy 已停止，请在「设置…」中启动"
+            "请先登录 Antigravity CLI (`agy`)，然后点击刷新"
         );
         assert_eq!(
             friendly_error(
-                "Built-in agy quota data is stale; restart built-in agy from Settings…",
+                "Antigravity CLI 1.1.10 is too old; upgrade to >= 1.1.11",
                 ui::Locale::Chinese
             ),
-            "内置 agy 数据已过期，请在「设置…」中重启"
+            "Antigravity CLI 版本过低，请升级 agy 至 >= 1.1.11"
         );
     }
 

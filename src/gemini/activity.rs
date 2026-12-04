@@ -9,8 +9,7 @@ pub const ACTIVITY_BUFFER_MAX_SECS: u64 = 45;
 pub const ACTIVITY_COOLDOWN_MIN_SECS: u64 = 8 * 60;
 pub const ACTIVITY_COOLDOWN_MAX_SECS: u64 = 14 * 60;
 pub const MANUAL_REFRESH_MIN_COOLDOWN_SECS: u64 = 30;
-pub const TUI_READY_FALLBACK_SECS: u64 = 30;
-pub const UNRESPONSIVE_LIMIT: u8 = 3;
+const FAILURE_BACKOFF_SECS: [u64; 3] = [60, 180, 300];
 
 const TRANSCRIPT_PROBE_TOP_K: usize = 16;
 
@@ -88,31 +87,27 @@ pub fn detect_activity_mtime_in(root: &Path) -> Option<SystemTime> {
     best
 }
 
-/// De-mechanized activity-driven `/usage` refresh scheduler.
+/// De-mechanized activity-driven headless `/usage` refresh scheduler.
 ///
 /// - Zero unattended heartbeat: never auto-refreshes without observed per-session conversation
 ///   activity (`conversations/*.db-wal` or `brain/<id>/.system_generated/logs/transcript.jsonl`).
 /// - Anchored random buffer delay (`15..=45s`) from the first observed activity so continuous
 ///   multi-agent activity cannot starve automatic refreshes.
 /// - Random cooldown (`8..=14 min`, `480..=840s`) between automatic `/usage` refreshes.
-/// - Manual refresh requires the host's initial statusLine frame (`updated_at >= host_started_unix`)
-///   or a 30s post-start fallback (`TUI_READY_FALLBACK_SECS`, in case a `<30s` fast restart with
-///   unchanged quota is skipped by the 30s bridge write throttle), and enforces a `30s` minimum
-///   cooldown aligned with the bridge write throttle.
+/// - `30s` minimum cooldown on manual/expand refreshes, single-flight `in_flight` guard,
+///   `sign_in_hold` gate (pauses auto/expand refreshes until manual retry succeeds), and
+///   exponential failure backoff.
 #[derive(Debug, Clone)]
 pub struct ActivityRefreshScheduler {
     rng: JitterRng,
-    host_started_at: Option<Instant>,
-    host_started_unix: Option<i64>,
-    initial_frame_ready: bool,
     last_seen_activity: Option<SystemTime>,
     pending_due_at: Option<Instant>,
     cooldown_until: Option<Instant>,
     manual_cooldown_until: Option<Instant>,
-    last_observed_updated_at: Option<i64>,
-    pending_baseline_updated_at: Option<i64>,
-    consecutive_unresponsive: u8,
-    unresponsive_warned: bool,
+    in_flight: bool,
+    sign_in_hold: bool,
+    consecutive_failures: u8,
+    backoff_until: Option<Instant>,
 }
 
 impl Default for ActivityRefreshScheduler {
@@ -134,17 +129,14 @@ impl ActivityRefreshScheduler {
     fn from_rng(rng: JitterRng) -> Self {
         Self {
             rng,
-            host_started_at: None,
-            host_started_unix: None,
-            initial_frame_ready: false,
             last_seen_activity: None,
             pending_due_at: None,
             cooldown_until: None,
             manual_cooldown_until: None,
-            last_observed_updated_at: None,
-            pending_baseline_updated_at: None,
-            consecutive_unresponsive: 0,
-            unresponsive_warned: false,
+            in_flight: false,
+            sign_in_hold: false,
+            consecutive_failures: 0,
+            backoff_until: None,
         }
     }
 
@@ -153,42 +145,31 @@ impl ActivityRefreshScheduler {
     }
 
     pub fn reset(&mut self) {
-        self.host_started_at = None;
-        self.host_started_unix = None;
-        self.initial_frame_ready = false;
         self.last_seen_activity = None;
         self.pending_due_at = None;
         self.cooldown_until = None;
         self.manual_cooldown_until = None;
-        self.last_observed_updated_at = None;
-        self.pending_baseline_updated_at = None;
-        self.consecutive_unresponsive = 0;
-        self.unresponsive_warned = false;
+        self.in_flight = false;
+        self.sign_in_hold = false;
+        self.consecutive_failures = 0;
+        self.backoff_until = None;
     }
 
-    pub fn on_host_started(
-        &mut self,
-        now: Instant,
-        host_started_unix: i64,
-        initial_activity: Option<SystemTime>,
-    ) {
-        self.reset();
-        self.host_started_at = Some(now);
-        self.host_started_unix = Some(host_started_unix);
-        self.last_seen_activity = initial_activity;
-        let cooldown = self.next_range_secs(ACTIVITY_COOLDOWN_MIN_SECS, ACTIVITY_COOLDOWN_MAX_SECS);
-        self.cooldown_until = Some(now + cooldown);
-        self.manual_cooldown_until =
-            Some(now + Duration::from_secs(MANUAL_REFRESH_MIN_COOLDOWN_SECS));
+    /// Initializes the scheduler baseline when entering Gemini mode or starting up.
+    pub fn on_initialized(&mut self, initial_activity: Option<SystemTime>) {
+        self.pending_due_at = None;
+        if let Some(mtime) = initial_activity
+            && self.last_seen_activity.is_none_or(|prev| mtime > prev)
+        {
+            self.last_seen_activity = Some(mtime);
+        }
     }
 
     /// Observes the latest per-session agy/Orca conversation activity timestamp.
     /// Returns `true` when new activity was detected and scheduled.
     ///
     /// Note: `last_seen_activity` is intentionally monotonic so WAL removal falling back to an
-    /// older transcript mtime never re-triggers. If the system clock is stepped significantly
-    /// backward, automatic activity detection stays quiet until file mtimes catch up or the
-    /// built-in agy host is restarted (`on_host_started` resets the baseline).
+    /// older transcript mtime never re-triggers.
     pub fn observe_activity(&mut self, now: Instant, activity_mtime: Option<SystemTime>) -> bool {
         let Some(mtime) = activity_mtime else {
             return false;
@@ -215,100 +196,71 @@ impl ActivityRefreshScheduler {
         });
     }
 
-    pub fn is_tui_ready(&self, now: Instant) -> bool {
-        self.initial_frame_ready
-            || self.host_started_at.is_some_and(|started| {
-                now.saturating_duration_since(started)
-                    >= Duration::from_secs(TUI_READY_FALLBACK_SECS)
-            })
+    pub fn is_in_flight(&self) -> bool {
+        self.in_flight
+    }
+
+    pub fn is_sign_in_hold(&self) -> bool {
+        self.sign_in_hold
+    }
+
+    pub fn consecutive_failures(&self) -> u8 {
+        self.consecutive_failures
     }
 
     pub fn should_trigger_activity_refresh(&self, now: Instant) -> bool {
-        !self.is_unresponsive()
-            && self.is_tui_ready(now)
+        !self.in_flight
+            && !self.sign_in_hold
             && self.pending_due_at.is_some_and(|due| now >= due)
             && self.cooldown_until.is_none_or(|c| now >= c)
+            && self.backoff_until.is_none_or(|b| now >= b)
     }
 
+    pub fn can_trigger_expand_refresh(&self, now: Instant) -> bool {
+        !self.in_flight
+            && !self.sign_in_hold
+            && self.manual_cooldown_until.is_none_or(|c| now >= c)
+            && self.backoff_until.is_none_or(|b| now >= b)
+    }
+
+    /// Explicit manual refresh is allowed even during `sign_in_hold` or failure backoff so the
+    /// user can retry after signing in, while still enforcing single-flight and 30s debounce.
     pub fn can_trigger_manual_refresh(&self, now: Instant) -> bool {
-        self.is_tui_ready(now) && self.manual_cooldown_until.is_none_or(|c| now >= c)
+        !self.in_flight && self.manual_cooldown_until.is_none_or(|c| now >= c)
     }
 
-    pub fn observe_quota_updated_at(&mut self, updated_at: Option<i64>) {
-        let Some(current) = updated_at else {
-            return;
-        };
-        if self.host_started_unix.is_some_and(|started| current >= started) {
-            self.initial_frame_ready = true;
-        }
-        let advanced_pending =
-            self.pending_baseline_updated_at.is_some_and(|baseline| current > baseline);
-        let advanced_observed = match self.last_observed_updated_at {
-            Some(prev) => current > prev,
-            None => self.consecutive_unresponsive > 0 && current > 0,
-        };
-        if self.last_observed_updated_at.is_none_or(|prev| current > prev) {
-            self.last_observed_updated_at = Some(current);
-        }
-        if advanced_pending || advanced_observed {
-            if advanced_pending {
-                self.pending_baseline_updated_at = None;
-            }
-            self.consecutive_unresponsive = 0;
-            self.unresponsive_warned = false;
-        }
-    }
-
-    fn record_unresponsive_strike(&mut self) -> bool {
-        self.consecutive_unresponsive = self.consecutive_unresponsive.saturating_add(1);
-        if self.consecutive_unresponsive >= UNRESPONSIVE_LIMIT && !self.unresponsive_warned {
-            self.unresponsive_warned = true;
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Records that a `/usage` refresh was dispatched. Resets the next random cooldown and
-    /// returns `true` if this attempt newly crossed the 3-strike unresponsive threshold.
-    pub fn record_refresh_triggered(
-        &mut self,
-        now: Instant,
-        baseline_updated_at: Option<i64>,
-    ) -> bool {
-        let newly_unresponsive = if self.pending_baseline_updated_at.is_some() {
-            self.record_unresponsive_strike()
-        } else {
-            false
-        };
-        if let Some(ts) = baseline_updated_at
-            && self.last_observed_updated_at.is_none_or(|prev| ts > prev)
-        {
-            self.last_observed_updated_at = Some(ts);
-        }
+    /// Records that a headless `/usage` fetch has been dispatched. Sets `in_flight` and
+    /// schedules the next random automatic cooldown (`8..=14m`) and `30s` manual cooldown.
+    pub fn record_fetch_started(&mut self, now: Instant) {
+        self.in_flight = true;
         self.pending_due_at = None;
         let cooldown = self.next_range_secs(ACTIVITY_COOLDOWN_MIN_SECS, ACTIVITY_COOLDOWN_MAX_SECS);
         self.cooldown_until = Some(now + cooldown);
         self.manual_cooldown_until =
             Some(now + Duration::from_secs(MANUAL_REFRESH_MIN_COOLDOWN_SECS));
-        self.pending_baseline_updated_at = Some(baseline_updated_at.unwrap_or(0));
-        newly_unresponsive
     }
 
-    pub fn record_sync_window_expired(&mut self, current_updated_at: Option<i64>) -> bool {
-        self.observe_quota_updated_at(current_updated_at);
-        if self.pending_baseline_updated_at.take().is_some() {
-            return self.record_unresponsive_strike();
+    /// Marks the in-flight headless fetch as succeeded, clearing `sign_in_hold` and failure
+    /// backoff and advancing the activity baseline.
+    pub fn record_fetch_succeeded(&mut self, current_activity: Option<SystemTime>) {
+        self.in_flight = false;
+        self.sign_in_hold = false;
+        self.consecutive_failures = 0;
+        self.backoff_until = None;
+        self.sync_activity_baseline(current_activity);
+    }
+
+    /// Marks the in-flight headless fetch as failed, optionally activating `sign_in_hold` and
+    /// setting exponential failure backoff.
+    pub fn record_fetch_failed(&mut self, now: Instant, sign_in_required: bool) {
+        self.in_flight = false;
+        if sign_in_required {
+            self.sign_in_hold = true;
         }
-        false
-    }
-
-    pub fn has_pending_sync(&self) -> bool {
-        self.pending_baseline_updated_at.is_some()
-    }
-
-    pub fn is_unresponsive(&self) -> bool {
-        self.consecutive_unresponsive >= UNRESPONSIVE_LIMIT
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let idx = usize::from(self.consecutive_failures.saturating_sub(1))
+            .min(FAILURE_BACKOFF_SECS.len() - 1);
+        self.backoff_until = Some(now + Duration::from_secs(FAILURE_BACKOFF_SECS[idx]));
     }
 
     /// Drops any queued automatic activity refresh (e.g. when the user disables auto-refresh).
@@ -318,7 +270,6 @@ impl ActivityRefreshScheduler {
 
     /// Advances the activity baseline to `current_activity` and clears any pending trigger so
     /// re-enabling auto-refresh does not immediately fire on stale activity from while disabled.
-    /// Monotonic like `observe_activity`; a large backward system clock jump clears on host restart.
     pub fn sync_activity_baseline(&mut self, current_activity: Option<SystemTime>) {
         self.pending_due_at = None;
         if let Some(mtime) = current_activity
@@ -332,10 +283,6 @@ impl ActivityRefreshScheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gemini::{
-        parse_statusline_payload, read_quota_updated_at, write_statusline_quota_throttled,
-    };
-    use serde_json::json;
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::UNIX_EPOCH;
@@ -366,20 +313,6 @@ mod tests {
     fn past_time(secs_ago: u64) -> SystemTime {
         let now_secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
         UNIX_EPOCH + Duration::from_secs(now_secs.saturating_sub(secs_ago))
-    }
-
-    fn sample_statusline_json() -> Vec<u8> {
-        serde_json::to_vec(&json!({
-            "quota": {
-                "3p-5h": {"remaining_fraction": 1, "reset_time": "1970-01-01T00:00:00Z", "reset_in_seconds": 0},
-                "3p-weekly": {"remaining_fraction": 0.8851833, "reset_time": "2026-12-04T03:57:19Z", "reset_in_seconds": 340196},
-                "gemini-5h": {"remaining_fraction": 0.9657054, "reset_time": "2026-11-30T06:33:03Z", "reset_in_seconds": 3943},
-                "gemini-weekly": {"remaining_fraction": 0.9336942, "reset_time": "2026-12-03T10:16:10Z", "reset_in_seconds": 276527}
-            },
-            "plan_tier": "Google AI Ultra",
-            "email": "User@Example.com"
-        }))
-        .unwrap()
     }
 
     // T1
@@ -530,7 +463,7 @@ mod tests {
 
         let start = Instant::now();
         let mut sched = ActivityRefreshScheduler::with_seed(11);
-        sched.on_host_started(start, 1_000, Some(t0));
+        sched.on_initialized(Some(t0));
 
         // First observation sees WAL = t2 -> schedules refresh.
         let detected = detect_activity_mtime_in(&root);
@@ -634,8 +567,7 @@ mod tests {
         let start = Instant::now();
         let t1 = past_time(10);
         let mut sched = ActivityRefreshScheduler::with_seed(55);
-        sched.on_host_started(start, 1_000, None);
-        sched.observe_quota_updated_at(Some(1_000));
+        sched.on_initialized(None);
 
         assert!(sched.observe_activity(start + Duration::from_secs(5), Some(t1)));
         let due =
@@ -648,13 +580,19 @@ mod tests {
         let start = Instant::now();
         let t0 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
         let mut sched = ActivityRefreshScheduler::with_seed(42);
-        sched.on_host_started(start, 1_000, Some(t0));
+        sched.on_initialized(Some(t0));
 
         // Zero unattended heartbeat: hours of idle with unchanged activity never trigger.
         assert!(!sched.observe_activity(start + Duration::from_secs(3600), Some(t0)));
         assert!(!sched.should_trigger_activity_refresh(start + Duration::from_secs(3600)));
 
-        // New activity during initial cooldown (8..=14 min) is queued, not triggered immediately.
+        // After initial fetch starts, cooldown (8..=14 min) applies.
+        sched.record_fetch_started(start);
+        assert!(sched.is_in_flight());
+        sched.record_fetch_succeeded(Some(t0));
+        assert!(!sched.is_in_flight());
+
+        // New activity during cooldown (8..=14 min) is queued, not triggered immediately.
         let t1 = t0 + Duration::from_secs(10);
         assert!(sched.observe_activity(start + Duration::from_secs(10), Some(t1)));
         assert!(!sched.should_trigger_activity_refresh(start + Duration::from_secs(60)));
@@ -664,9 +602,8 @@ mod tests {
         let due_check =
             start + Duration::from_secs(ACTIVITY_COOLDOWN_MAX_SECS + ACTIVITY_BUFFER_MAX_SECS);
         assert!(sched.should_trigger_activity_refresh(due_check));
-        assert!(!sched.record_refresh_triggered(due_check, Some(1_000)));
-        sched.observe_quota_updated_at(Some(1_900));
-        assert!(!sched.has_pending_sync());
+        sched.record_fetch_started(due_check);
+        sched.record_fetch_succeeded(Some(t1));
 
         // After cooldown expires, new activity waits for random 15..=45s buffer.
         let after_cd = due_check + Duration::from_secs(ACTIVITY_COOLDOWN_MAX_SECS + 10);
@@ -681,8 +618,9 @@ mod tests {
         let start = Instant::now();
         let t0 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
         let mut sched = ActivityRefreshScheduler::with_seed(7);
-        sched.on_host_started(start, 1_000, Some(t0));
-        sched.observe_quota_updated_at(Some(1_000));
+        sched.on_initialized(Some(t0));
+        sched.record_fetch_started(start);
+        sched.record_fetch_succeeded(Some(t0));
 
         // Simulate continuous activity every 10s; refresh must still fire once cooldown + buffer
         // elapses rather than being pushed out indefinitely.
@@ -693,8 +631,8 @@ mod tests {
             sched.observe_activity(now, Some(mtime));
             if sched.should_trigger_activity_refresh(now) {
                 triggered_at = Some(step * 10);
-                let _ = sched.record_refresh_triggered(now, Some(1_000));
-                sched.observe_quota_updated_at(Some(1_000 + step as i64 * 10));
+                sched.record_fetch_started(now);
+                sched.record_fetch_succeeded(Some(mtime));
                 break;
             }
         }
@@ -726,111 +664,54 @@ mod tests {
     }
 
     #[test]
-    fn activity_scheduler_requires_tui_ready_manual_cooldown_and_recovers_after_unresponsive() {
+    fn activity_scheduler_enforces_in_flight_manual_debounce_and_failure_backoff() {
         let start = Instant::now();
-        let host_started_unix = 1_000;
+        let t0 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
         let mut sched = ActivityRefreshScheduler::with_seed(99);
-        sched.on_host_started(start, host_started_unix, None);
+        sched.on_initialized(Some(t0));
 
-        // Before initial statusLine frame (`updated_at >= host_started_unix`), TUI readiness is
-        // gated during the first 30s after startup, and stale pre-start timestamps do not unlock
-        // it early.
-        assert!(!sched.is_tui_ready(start));
-        assert!(!sched.is_tui_ready(start + Duration::from_secs(29)));
-        assert!(!sched.can_trigger_manual_refresh(start + Duration::from_secs(29)));
-        sched.observe_quota_updated_at(Some(host_started_unix - 1));
-        assert!(!sched.is_tui_ready(start + Duration::from_secs(29)));
-        assert!(!sched.can_trigger_manual_refresh(start + Duration::from_secs(29)));
+        assert!(sched.can_trigger_manual_refresh(start));
+        sched.record_fetch_started(start);
+        assert!(sched.is_in_flight());
+        assert!(!sched.can_trigger_manual_refresh(start + Duration::from_secs(60)));
 
-        // First fresh frame unlocks TUI readiness immediately, still respecting the 30s manual cooldown.
-        sched.observe_quota_updated_at(Some(host_started_unix));
-        assert!(sched.is_tui_ready(start + Duration::from_secs(5)));
+        // First failure sets 60s backoff for automatic/expand refresh, but manual still follows 30s.
+        let fail_at = start + Duration::from_secs(5);
+        sched.record_fetch_failed(fail_at, false);
+        assert!(!sched.is_in_flight());
+        assert!(!sched.is_sign_in_hold());
+        assert_eq!(sched.consecutive_failures(), 1);
         assert!(!sched.can_trigger_manual_refresh(start + Duration::from_secs(29)));
         assert!(sched.can_trigger_manual_refresh(start + Duration::from_secs(30)));
-
-        // Strike 1
-        let t1 = start + Duration::from_secs(30);
-        assert!(!sched.record_refresh_triggered(t1, Some(1_000)));
-        assert!(!sched.can_trigger_manual_refresh(t1 + Duration::from_secs(10)));
-        assert!(!sched.record_sync_window_expired(Some(1_000)));
-        assert!(!sched.is_unresponsive());
-
-        // Strike 2
-        let t2 = t1 + Duration::from_secs(35);
-        assert!(sched.can_trigger_manual_refresh(t2));
-        assert!(!sched.record_refresh_triggered(t2, Some(1_000)));
-        assert!(!sched.record_sync_window_expired(Some(1_000)));
-        assert!(!sched.is_unresponsive());
-
-        // Strike 3 -> warns once, and `pending_baseline_updated_at` is consumed by `take()`.
-        let t3 = t2 + Duration::from_secs(35);
-        assert!(!sched.record_refresh_triggered(t3, Some(1_000)));
-        assert!(sched.record_sync_window_expired(Some(1_000)));
-        assert!(sched.is_unresponsive());
-        assert!(!sched.has_pending_sync());
-
-        // Unchanged updated_at keeps unresponsive state.
-        sched.observe_quota_updated_at(Some(1_000));
-        assert!(sched.is_unresponsive());
-
-        // Passive recovery: advancing updated_at unconditionally clears unresponsive state even
-        // when `pending_baseline_updated_at` is `None`.
-        sched.observe_quota_updated_at(Some(1_200));
-        assert!(!sched.is_unresponsive());
+        assert!(!sched.can_trigger_expand_refresh(fail_at + Duration::from_secs(59)));
+        assert!(sched.can_trigger_expand_refresh(fail_at + Duration::from_secs(60)));
     }
 
     #[test]
-    fn activity_scheduler_fast_restart_throttled_first_frame_unblocks_after_30s() {
-        let suffix = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("codex-status-fast-restart-{suffix}"));
-        let path = dir.join("agy-quota.json");
-
-        // Previous host wrote agy-quota.json at t = 1_796_000_000.
-        let prev_write_unix = 1_796_000_000;
-        let first = parse_statusline_payload(&sample_statusline_json(), prev_write_unix).unwrap();
-        assert!(write_statusline_quota_throttled(&path, &first, prev_write_unix).unwrap());
-
-        // Host restarts 10s later (< 30s) and emits an identical first frame at +12s; the 30s
-        // bridge write throttle skips the write, leaving updated_at < host_started_unix.
-        let host_started_unix = prev_write_unix + 10;
-        let first_frame =
-            parse_statusline_payload(&sample_statusline_json(), host_started_unix + 2).unwrap();
-        assert!(
-            !write_statusline_quota_throttled(&path, &first_frame, host_started_unix + 2).unwrap()
-        );
-        let observed_updated_at = read_quota_updated_at(&path);
-        assert_eq!(observed_updated_at, Some(prev_write_unix));
-        assert!(observed_updated_at.unwrap() < host_started_unix);
-
+    fn sign_in_hold_pauses_auto_and_expand_refreshes_until_manual_retry_succeeds() {
         let start = Instant::now();
-        let t0 = UNIX_EPOCH + Duration::from_secs(1_796_000_000);
-        let mut sched = ActivityRefreshScheduler::with_seed(123);
-        sched.on_host_started(start, host_started_unix, Some(t0));
-        sched.observe_quota_updated_at(observed_updated_at);
+        let t0 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let t1 = t0 + Duration::from_secs(60);
+        let mut sched = ActivityRefreshScheduler::with_seed(55);
+        sched.on_initialized(Some(t0));
 
-        // Before 30s post-start: TUI gate still protects against premature keystrokes.
-        assert!(!sched.is_tui_ready(start));
-        assert!(!sched.is_tui_ready(start + Duration::from_secs(29)));
-        assert!(!sched.can_trigger_manual_refresh(start + Duration::from_secs(29)));
-        assert!(!sched.should_trigger_activity_refresh(start + Duration::from_secs(29)));
+        sched.record_fetch_started(start);
+        sched.record_fetch_failed(start + Duration::from_secs(2), true);
+        assert!(sched.is_sign_in_hold());
 
-        // At 30s post-start: fallback unlocks TUI readiness and manual refresh works.
-        let at_30s = start + Duration::from_secs(TUI_READY_FALLBACK_SECS);
-        assert!(sched.is_tui_ready(at_30s));
-        assert!(sched.can_trigger_manual_refresh(at_30s));
-        assert!(!sched.record_refresh_triggered(at_30s, observed_updated_at));
-        assert!(!sched.can_trigger_manual_refresh(at_30s + Duration::from_secs(29)));
-        assert!(sched.can_trigger_manual_refresh(at_30s + Duration::from_secs(30)));
+        // New activity arrives and long time passes -> both auto and expand stay paused.
+        let later = start + Duration::from_secs(3600);
+        assert!(sched.observe_activity(later, Some(t1)));
+        assert!(!sched.should_trigger_activity_refresh(later + Duration::from_secs(60)));
+        assert!(!sched.can_trigger_expand_refresh(later + Duration::from_secs(60)));
 
-        // Automatic activity refresh also works normally once cooldown + buffer elapse.
-        let t1 = t0 + Duration::from_secs(40);
-        assert!(sched.observe_activity(at_30s + Duration::from_secs(10), Some(t1)));
-        let due_check =
-            at_30s + Duration::from_secs(ACTIVITY_COOLDOWN_MAX_SECS + ACTIVITY_BUFFER_MAX_SECS);
-        assert!(sched.is_tui_ready(due_check));
-        assert!(sched.should_trigger_activity_refresh(due_check));
-
-        fs::remove_dir_all(dir).unwrap();
+        // Explicit manual refresh is allowed to attempt recovery.
+        assert!(sched.can_trigger_manual_refresh(later));
+        sched.record_fetch_started(later);
+        sched.record_fetch_succeeded(Some(t1));
+        assert!(!sched.is_sign_in_hold());
+        assert_eq!(sched.consecutive_failures(), 0);
+        assert!(sched.can_trigger_expand_refresh(later + Duration::from_secs(30)));
     }
 
     #[test]
@@ -842,8 +723,9 @@ mod tests {
         let t3 = t0 + Duration::from_secs(900);
 
         let mut sched = ActivityRefreshScheduler::with_seed(77);
-        sched.on_host_started(start, 1_000, Some(t0));
-        sched.observe_quota_updated_at(Some(1_000));
+        sched.on_initialized(Some(t0));
+        sched.record_fetch_started(start);
+        sched.record_fetch_succeeded(Some(t0));
 
         // Activity arrives and queues a pending refresh.
         assert!(sched.observe_activity(start + Duration::from_secs(10), Some(t1)));
@@ -868,37 +750,5 @@ mod tests {
         assert!(sched.should_trigger_activity_refresh(
             after_cd + Duration::from_secs(5 + ACTIVITY_BUFFER_MAX_SECS),
         ));
-    }
-
-    #[test]
-    fn unresponsive_suppresses_activity_refresh_but_still_allows_manual_refresh() {
-        let start = Instant::now();
-        let t0 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-        let t1 = t0 + Duration::from_secs(60);
-        let mut sched = ActivityRefreshScheduler::with_seed(55);
-        sched.on_host_started(start, 1_000, Some(t0));
-        sched.observe_quota_updated_at(Some(1_000));
-
-        // Drive scheduler into 3-strike unresponsive state.
-        let mut cursor = start + Duration::from_secs(MANUAL_REFRESH_MIN_COOLDOWN_SECS);
-        for _ in 0..3 {
-            sched.record_refresh_triggered(cursor, Some(1_000));
-            sched.record_sync_window_expired(Some(1_000));
-            cursor += Duration::from_secs(MANUAL_REFRESH_MIN_COOLDOWN_SECS);
-        }
-        assert!(sched.is_unresponsive());
-
-        // New activity arrives and cooldown + buffer elapse, but activity refresh stays suppressed.
-        assert!(sched.observe_activity(cursor, Some(t1)));
-        let after_cd =
-            cursor + Duration::from_secs(ACTIVITY_COOLDOWN_MAX_SECS + ACTIVITY_BUFFER_MAX_SECS);
-        assert!(!sched.should_trigger_activity_refresh(after_cd));
-        // Explicit manual refresh remains allowed after cooldown.
-        assert!(sched.can_trigger_manual_refresh(after_cd));
-
-        // Once quota advances, unresponsive clears and automatic refresh resumes.
-        sched.observe_quota_updated_at(Some(1_500));
-        assert!(!sched.is_unresponsive());
-        assert!(sched.should_trigger_activity_refresh(after_cd));
     }
 }

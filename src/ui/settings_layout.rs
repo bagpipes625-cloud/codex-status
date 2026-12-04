@@ -29,7 +29,6 @@ pub const TOGGLE_KNOB_RADIUS: f32 = 7.0;
 const ROW_PROVIDER_HEIGHT: f32 = 44.0;
 const ROW_ACTIVITY_OR_INTERVAL_HEIGHT: f32 = 50.0;
 const ROW_EXPAND_REFRESH_HEIGHT: f32 = 76.0;
-const ROW_AGY_SERVICE_HEIGHT: f32 = 52.0;
 
 const ROW_THEME_HEIGHT: f32 = 42.0;
 const ROW_LOCALE_HEIGHT: f32 = 42.0;
@@ -201,8 +200,6 @@ pub enum SettingsHit {
     GeminiAutoRefresh,
     CodexRefreshInterval(u32),
     ExpandRefresh(ExpandRefreshOption),
-    GeminiHostRestart,
-    GeminiHostToggle,
     Theme(ThemeOption),
     Locale(LocaleOption),
     AlertThreshold(Option<u8>),
@@ -214,7 +211,6 @@ pub enum SettingsHit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SettingsHitContext {
     pub provider_switch_enabled: bool,
-    pub gemini_host_restart_enabled: bool,
     pub quota_switching_available: bool,
 }
 
@@ -244,13 +240,6 @@ pub struct RowGeometry {
     pub divider_y: Option<f32>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct AgyServiceLayout {
-    pub row: RowGeometry,
-    pub restart_button: LayoutRect,
-    pub toggle_button: LayoutRect,
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct SettingsLayout {
     pub provider: ProviderKind,
@@ -275,7 +264,6 @@ pub struct SettingsLayout {
     pub codex_interval_segment: Option<SegmentedControl<3>>,
     pub expand_refresh_row: RowGeometry,
     pub expand_refresh_segment: SegmentedControl<5>,
-    pub agy_service: Option<AgyServiceLayout>,
 
     // Card 2: Appearance & General
     pub general_card: LayoutRect,
@@ -392,7 +380,6 @@ pub fn settings_layout(provider: ProviderKind) -> SettingsLayout {
     y += ROW_ACTIVITY_OR_INTERVAL_HEIGHT;
 
     // Row 3: Refresh on Open (full-width 5-option capsule below title + description)
-    let expand_has_next = provider == ProviderKind::Gemini;
     let expand_bounds = LayoutRect::new(card_left, y, card_right, y + ROW_EXPAND_REFRESH_HEIGHT);
     let expand_refresh_segment = SegmentedControl::<5>::from_track(LayoutRect::new(
         content_left,
@@ -404,40 +391,9 @@ pub fn settings_layout(provider: ProviderKind) -> SettingsLayout {
         bounds: expand_bounds,
         label: LayoutRect::new(content_left, y + 7.0, content_right, y + 23.0),
         description: Some(LayoutRect::new(content_left, y + 23.0, content_right, y + 39.0)),
-        divider_y: expand_has_next.then_some(y + ROW_EXPAND_REFRESH_HEIGHT),
+        divider_y: None,
     };
     y += ROW_EXPAND_REFRESH_HEIGHT;
-
-    // Row 4 (Gemini only): Built-in agy Service
-    let agy_service = if provider == ProviderKind::Gemini {
-        let row_bounds = LayoutRect::new(card_left, y, card_right, y + ROW_AGY_SERVICE_HEIGHT);
-        let btn_top = y + (ROW_AGY_SERVICE_HEIGHT - BUTTON_HEIGHT) * 0.5;
-        let btn_w = 58.0;
-        let btn_gap = 8.0;
-        let toggle_button =
-            LayoutRect::new(content_right - btn_w, btn_top, content_right, btn_top + BUTTON_HEIGHT);
-        let restart_button = LayoutRect::new(
-            toggle_button.left - btn_gap - btn_w,
-            btn_top,
-            toggle_button.left - btn_gap,
-            btn_top + BUTTON_HEIGHT,
-        );
-        let row = RowGeometry {
-            bounds: row_bounds,
-            label: LayoutRect::new(content_left, y + 7.0, restart_button.left - 10.0, y + 25.0),
-            description: Some(LayoutRect::new(
-                content_left,
-                y + 25.0,
-                restart_button.left - 10.0,
-                y + 45.0,
-            )),
-            divider_y: None,
-        };
-        y += ROW_AGY_SERVICE_HEIGHT;
-        Some(AgyServiceLayout { row, restart_button, toggle_button })
-    } else {
-        None
-    };
 
     let engine_bottom = y + CARD_BOTTOM_PAD;
     let engine_card = LayoutRect::new(card_left, engine_top, card_right, engine_bottom);
@@ -569,7 +525,6 @@ pub fn settings_layout(provider: ProviderKind) -> SettingsLayout {
         codex_interval_segment,
         expand_refresh_row,
         expand_refresh_segment,
-        agy_service,
         general_card,
         general_card_title,
         general_card_header_divider_y,
@@ -629,15 +584,6 @@ pub fn hit_test(
         }
     }
 
-    if let Some(agy) = layout.agy_service {
-        if ctx.gemini_host_restart_enabled && agy.restart_button.contains(x_dip, y_dip) {
-            return Some(SettingsHit::GeminiHostRestart);
-        }
-        if agy.toggle_button.contains(x_dip, y_dip) {
-            return Some(SettingsHit::GeminiHostToggle);
-        }
-    }
-
     for (rect, option) in layout.theme_segment.items.iter().zip(ThemeOption::ALL) {
         if rect.contains(x_dip, y_dip) {
             return Some(SettingsHit::Theme(option));
@@ -693,11 +639,7 @@ mod tests {
     use crate::ui::Locale;
 
     fn all_enabled_ctx() -> SettingsHitContext {
-        SettingsHitContext {
-            provider_switch_enabled: true,
-            gemini_host_restart_enabled: true,
-            quota_switching_available: true,
-        }
+        SettingsHitContext { provider_switch_enabled: true, quota_switching_available: true }
     }
 
     fn collect_control_rects(layout: &SettingsLayout) -> Vec<(&'static str, LayoutRect)> {
@@ -748,14 +690,6 @@ mod tests {
         if let Some(seg) = layout.codex_interval_segment {
             rects.push(("codex_interval_segment", seg.track));
         }
-        if let Some(agy) = layout.agy_service {
-            rects.push(("agy_label", agy.row.label));
-            if let Some(desc) = agy.row.description {
-                rects.push(("agy_desc", desc));
-            }
-            rects.push(("agy_restart", agy.restart_button));
-            rects.push(("agy_toggle", agy.toggle_button));
-        }
         rects
     }
 
@@ -778,10 +712,6 @@ mod tests {
             }
             if let Some(seg) = layout.codex_interval_segment {
                 assert!(seg.track.is_inside(layout.engine_card));
-            }
-            if let Some(agy) = layout.agy_service {
-                assert!(agy.restart_button.is_inside(layout.engine_card));
-                assert!(agy.toggle_button.is_inside(layout.engine_card));
             }
 
             // Card 2 children stay inside general_card
@@ -811,19 +741,17 @@ mod tests {
     }
 
     #[test]
-    fn gemini_height_adapts_for_agy_service_row_while_general_card_stays_stable() {
+    fn gemini_and_codex_share_compact_height_and_general_card_stays_stable() {
         let codex = settings_layout(ProviderKind::Codex);
         let gemini = settings_layout(ProviderKind::Gemini);
 
-        assert!(codex.agy_service.is_none());
         assert!(codex.codex_interval_segment.is_some());
         assert!(codex.gemini_auto_refresh_toggle.is_none());
 
-        assert!(gemini.agy_service.is_some());
         assert!(gemini.codex_interval_segment.is_none());
         assert!(gemini.gemini_auto_refresh_toggle.is_some());
 
-        assert_eq!(gemini.height - codex.height, ROW_AGY_SERVICE_HEIGHT);
+        assert_eq!(gemini.height, codex.height);
         assert_eq!(codex.general_card.height(), gemini.general_card.height());
     }
 
@@ -866,13 +794,6 @@ mod tests {
                 assert_eq!(hit_test(&layout, x, y, ctx), Some(SettingsHit::ExpandRefresh(option)));
             }
 
-            if let Some(agy) = layout.agy_service {
-                let (rx, ry) = agy.restart_button.center();
-                assert_eq!(hit_test(&layout, rx, ry, ctx), Some(SettingsHit::GeminiHostRestart));
-                let (gx, gy) = agy.toggle_button.center();
-                assert_eq!(hit_test(&layout, gx, gy, ctx), Some(SettingsHit::GeminiHostToggle));
-            }
-
             for (rect, option) in layout.theme_segment.items.iter().zip(ThemeOption::ALL) {
                 let (x, y) = rect.center();
                 assert_eq!(hit_test(&layout, x, y, ctx), Some(SettingsHit::Theme(option)));
@@ -904,24 +825,14 @@ mod tests {
     #[test]
     fn disabled_controls_are_non_interactive_without_shifting_layout_height() {
         let layout = settings_layout(ProviderKind::Gemini);
-        let disabled_ctx = SettingsHitContext {
-            provider_switch_enabled: false,
-            gemini_host_restart_enabled: false,
-            quota_switching_available: false,
-        };
+        let disabled_ctx =
+            SettingsHitContext { provider_switch_enabled: false, quota_switching_available: false };
 
         // Provider switching disabled while reset panel is busy
         for rect in layout.provider_segment.items {
             let (x, y) = rect.center();
             assert_eq!(hit_test(&layout, x, y, disabled_ctx), None);
         }
-
-        // agy restart disabled when host is stopped, while toggle remains active
-        let agy = layout.agy_service.expect("gemini agy service row");
-        let (rx, ry) = agy.restart_button.center();
-        assert_eq!(hit_test(&layout, rx, ry, disabled_ctx), None);
-        let (gx, gy) = agy.toggle_button.center();
-        assert_eq!(hit_test(&layout, gx, gy, disabled_ctx), Some(SettingsHit::GeminiHostToggle));
 
         // Single-quota accounts keep the tray quota row in place but disable clicks
         assert_eq!(layout.tray_quota_row.bounds.height(), ROW_TRAY_QUOTA_HEIGHT);

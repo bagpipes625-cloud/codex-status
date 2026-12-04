@@ -66,9 +66,6 @@ pub struct SettingsWindowView<'a> {
     pub gemini_auto_refresh_enabled: bool,
     pub codex_refresh_minutes: u32,
     pub expand_refresh: ExpandRefreshOption,
-    pub gemini_host_running: bool,
-    pub gemini_host_starting: bool,
-    pub gemini_host_unresponsive: bool,
     pub theme_option: ThemeOption,
     pub locale_option: LocaleOption,
     pub alert_threshold: Option<u8>,
@@ -323,10 +320,6 @@ struct SettingsBrushes {
     toggle_off: ID2D1SolidColorBrush,
     toggle_knob: ID2D1SolidColorBrush,
     toggle_knob_hc_on: ID2D1SolidColorBrush,
-    danger: ID2D1SolidColorBrush,
-    danger_hover_bg: ID2D1SolidColorBrush,
-    accent_hover_bg: ID2D1SolidColorBrush,
-    online: ID2D1SolidColorBrush,
     shadow_far: ID2D1SolidColorBrush,
     shadow_near: ID2D1SolidColorBrush,
 }
@@ -334,11 +327,6 @@ struct SettingsBrushes {
 impl SettingsBrushes {
     fn new(target: &ID2D1HwndRenderTarget, p: SettingsPalette) -> Result<Self> {
         let solid = |c: COLORREF| unsafe { target.CreateSolidColorBrush(&color(c), None) };
-        let alpha = |c: COLORREF, a: f32| {
-            let mut f = color(c);
-            f.a = a;
-            unsafe { target.CreateSolidColorBrush(&f, None) }
-        };
         let black_alpha = |a: f32| unsafe {
             target.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a }, None)
         };
@@ -358,10 +346,6 @@ impl SettingsBrushes {
             toggle_off: solid(p.toggle_off)?,
             toggle_knob: solid(p.toggle_knob)?,
             toggle_knob_hc_on: solid(p.toggle_knob_hc_on)?,
-            danger: solid(p.danger)?,
-            danger_hover_bg: alpha(p.danger, if p.dark { 0.18 } else { 0.12 })?,
-            accent_hover_bg: alpha(p.accent, if p.dark { 0.20 } else { 0.12 })?,
-            online: solid(p.online)?,
             shadow_far: black_alpha(if p.dark { 0.22 } else { 0.055 })?,
             shadow_near: black_alpha(if p.dark { 0.28 } else { 0.075 })?,
         })
@@ -725,53 +709,6 @@ fn draw_engine_card(
         b,
     );
     draw_row_divider(target, layout.engine_card, layout.expand_refresh_row.divider_y, b);
-
-    // Row 4 (Gemini only): Built-in agy Service
-    if let Some(agy) = layout.agy_service {
-        draw_text_rect(
-            target,
-            locale.text("Built-in agy Service", "内置 agy 服务"),
-            agy.row.label,
-            &f.row_label,
-            &b.text,
-        );
-        if let Some(desc) = agy.row.description {
-            let (status_text, status_brush) = agy_status_label_and_brush(view, locale, b);
-            draw_text_rect(target, status_text, desc, &f.row_desc, status_brush);
-        }
-
-        // Restart button
-        let restart_enabled = view.gemini_host_running;
-        let restart_hovered =
-            restart_enabled && view.hovered == Some(SettingsHit::GeminiHostRestart);
-        draw_action_button(
-            target,
-            agy.restart_button,
-            locale.text("Restart", "重启"),
-            ButtonTone::Neutral,
-            restart_enabled,
-            restart_hovered,
-            &f.control_small_center,
-            b,
-        );
-
-        // Start / Stop button
-        let is_active = view.gemini_host_running || view.gemini_host_starting;
-        let toggle_label =
-            if is_active { locale.text("Stop", "停止") } else { locale.text("Start", "启动") };
-        let toggle_tone = if is_active { ButtonTone::Danger } else { ButtonTone::Accent };
-        let toggle_hovered = view.hovered == Some(SettingsHit::GeminiHostToggle);
-        draw_action_button(
-            target,
-            agy.toggle_button,
-            toggle_label,
-            toggle_tone,
-            true,
-            toggle_hovered,
-            &f.control_small_center,
-            b,
-        );
-    }
 }
 
 fn draw_general_card(
@@ -1176,65 +1113,6 @@ fn draw_toggle(
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ButtonTone {
-    Neutral,
-    Accent,
-    Danger,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_action_button(
-    target: &ID2D1HwndRenderTarget,
-    bounds: LayoutRect,
-    label: &str,
-    tone: ButtonTone,
-    enabled: bool,
-    hovered: bool,
-    format: &IDWriteTextFormat,
-    b: &SettingsBrushes,
-) {
-    let button = rounded_rect(
-        bounds.left + 0.5,
-        bounds.top + 0.5,
-        bounds.right - 0.5,
-        bounds.bottom - 0.5,
-        BUTTON_RADIUS,
-    );
-    let (border_brush, text_brush, hover_fill) = if !enabled {
-        (&b.line, &b.disabled_text, None)
-    } else {
-        match tone {
-            ButtonTone::Neutral => (&b.line, &b.interactive, Some(&b.line)),
-            ButtonTone::Accent => (&b.accent, &b.accent, Some(&b.accent_hover_bg)),
-            ButtonTone::Danger => (&b.danger, &b.danger, Some(&b.danger_hover_bg)),
-        }
-    };
-    unsafe {
-        if hovered && let Some(fill) = hover_fill {
-            target.FillRoundedRectangle(&button, fill);
-        }
-        target.DrawRoundedRectangle(&button, border_brush, 1.0, None::<&ID2D1StrokeStyle>);
-    }
-    draw_text_rect(target, label, bounds, format, text_brush);
-}
-
-fn agy_status_label_and_brush<'a>(
-    view: &SettingsWindowView<'_>,
-    locale: Locale,
-    b: &'a SettingsBrushes,
-) -> (&'static str, &'a ID2D1SolidColorBrush) {
-    if view.gemini_host_starting {
-        (locale.text("Starting…", "启动中…"), &b.muted)
-    } else if view.gemini_host_running && view.gemini_host_unresponsive {
-        (locale.text("Unresponsive · restart recommended", "无响应 · 建议重启"), &b.danger)
-    } else if view.gemini_host_running {
-        (locale.text("Running · local statusLine mode", "运行中 · 本地 statusLine 模式"), &b.online)
-    } else {
-        (locale.text("Stopped · last snapshot only", "已停止 · 仅保留上次快照"), &b.muted)
-    }
-}
-
 fn to_rounded(r: LayoutRect, radius: f32) -> D2D1_ROUNDED_RECT {
     rounded_rect(r.left, r.top, r.right, r.bottom, radius)
 }
@@ -1440,59 +1318,6 @@ pub(crate) fn paint_gdi(hdc: HDC, input: &SettingsPaintInput<'_>) {
             true,
             p,
         );
-
-        if let Some(agy) = layout.agy_service {
-            gdi_draw_text(
-                hdc,
-                locale,
-                locale.text("Built-in agy Service", "内置 agy 服务"),
-                gdi_rect(agy.row.label, dpi),
-                scale(12, dpi),
-                FW_NORMAL_GDI,
-                p.text,
-                DT_LEFT,
-            );
-            gdi_draw_rounded_box(
-                hdc,
-                gdi_rect(agy.restart_button, dpi),
-                scale(BUTTON_RADIUS as i32 * 2, dpi),
-                p.surface_alt,
-                p.line,
-            );
-            gdi_draw_text(
-                hdc,
-                locale,
-                locale.text("Restart", "重启"),
-                gdi_rect(agy.restart_button, dpi),
-                scale(11, dpi),
-                FW_NORMAL_GDI,
-                if view.gemini_host_running { p.interactive } else { p.disabled_text },
-                DT_CENTER,
-            );
-            let is_active = view.gemini_host_running || view.gemini_host_starting;
-            let toggle_color = if is_active { p.danger } else { p.accent };
-            gdi_draw_rounded_box(
-                hdc,
-                gdi_rect(agy.toggle_button, dpi),
-                scale(BUTTON_RADIUS as i32 * 2, dpi),
-                p.surface_alt,
-                toggle_color,
-            );
-            gdi_draw_text(
-                hdc,
-                locale,
-                if is_active {
-                    locale.text("Stop", "停止")
-                } else {
-                    locale.text("Start", "启动")
-                },
-                gdi_rect(agy.toggle_button, dpi),
-                scale(11, dpi),
-                FW_NORMAL_GDI,
-                toggle_color,
-                DT_CENTER,
-            );
-        }
 
         // Card 2: Appearance & General
         gdi_draw_rounded_box(

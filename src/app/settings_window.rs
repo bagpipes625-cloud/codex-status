@@ -254,12 +254,10 @@ impl AppState {
         }
     }
 
-    fn settings_hit_context(&mut self) -> SettingsHitContext {
-        let gemini_host_running = self.gemini_host_running();
+    fn settings_hit_context(&self) -> SettingsHitContext {
         let quota_switch = quota_switching_available(&self.active_slot().display);
         SettingsHitContext {
             provider_switch_enabled: !self.reset_panel.busy,
-            gemini_host_restart_enabled: gemini_host_running,
             quota_switching_available: quota_switch,
         }
     }
@@ -329,25 +327,6 @@ impl AppState {
                     self.locale.text("Refresh on open disabled", "已关闭展开面板刷新").to_owned()
                 };
                 self.set_settings_feedback(feedback);
-                self.sync_settings_window();
-            }
-            SettingsHit::GeminiHostRestart => {
-                if self.gemini_host_running() {
-                    self.restart_gemini_host();
-                    let label = self.locale.text("Restarting built-in agy…", "正在重启内置 agy…");
-                    self.set_settings_feedback(label);
-                    self.sync_settings_window();
-                }
-            }
-            SettingsHit::GeminiHostToggle => {
-                let was_active = self.gemini_host_running() || self.gemini_host_starting();
-                self.toggle_gemini_host();
-                let label = if was_active {
-                    self.locale.text("Built-in agy stopped", "已停止内置 agy")
-                } else {
-                    self.locale.text("Starting built-in agy…", "正在启动内置 agy…")
-                };
-                self.set_settings_feedback(label);
                 self.sync_settings_window();
             }
             SettingsHit::Theme(option) => {
@@ -582,9 +561,6 @@ unsafe extern "system" fn settings_window_proc(
 
             match message {
                 WM_PAINT => {
-                    let gemini_host_running = state.gemini_host_running();
-                    let gemini_host_starting = state.gemini_host_starting();
-                    let gemini_host_unresponsive = state.gemini_scheduler.is_unresponsive();
                     let quota_switch = quota_switching_available(&state.active_slot().display);
                     let startup_enabled = state.settings_window.startup_enabled;
                     let view = ui::SettingsWindowView {
@@ -596,9 +572,6 @@ unsafe extern "system" fn settings_window_proc(
                             state.settings.refresh_on_expand_enabled,
                             state.settings.refresh_on_expand_interval_mins,
                         ),
-                        gemini_host_running,
-                        gemini_host_starting,
-                        gemini_host_unresponsive,
                         theme_option: ThemeOption::from_setting(&state.settings.theme),
                         locale_option: LocaleOption::from_setting(&state.settings.locale),
                         alert_threshold: state.settings.alert_threshold,

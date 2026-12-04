@@ -38,7 +38,6 @@ pub struct Settings {
     pub onboarding_shown: bool,
     pub last_alert_reset: Option<i64>,
     pub last_alert_reset_gemini: Option<i64>,
-    pub gemini_host_enabled: bool,
     pub gemini_auto_refresh_enabled: bool,
     pub refresh_on_expand_enabled: bool,
     pub refresh_on_expand_interval_mins: u32,
@@ -56,7 +55,6 @@ impl Default for Settings {
             onboarding_shown: false,
             last_alert_reset: None,
             last_alert_reset_gemini: None,
-            gemini_host_enabled: true,
             gemini_auto_refresh_enabled: true,
             refresh_on_expand_enabled: false,
             refresh_on_expand_interval_mins: 10,
@@ -140,6 +138,7 @@ impl AppStore {
             updates_directory: base.join(APP_DIR).join("updates").join(channel),
         };
         store.cleanup_stale_state_files();
+        store.cleanup_legacy_agy_host_files();
         store
     }
 
@@ -186,12 +185,16 @@ impl AppStore {
         self.directory.join("agy-quota.json")
     }
 
-    pub fn gemini_workspace_dir(&self) -> PathBuf {
-        self.directory.join("agy-workspace")
-    }
-
-    pub fn gemini_settings_path(&self) -> PathBuf {
-        self.directory.join("agy-statusline-settings.json")
+    /// Best-effort cleanup of obsolete ConPTY/statusLine files left by v0.6.32 and earlier.
+    /// Never removes user data (`agy-quota.json`, `settings.json`, `usage-history.json`,
+    /// `snapshot.json`, `tray-errors.log`) or a non-empty `agy-workspace/`.
+    pub fn cleanup_legacy_agy_host_files(&self) {
+        let _ = fs::remove_file(self.directory.join("agy-statusline-settings.json"));
+        let _ = fs::remove_file(self.directory.join("bridge.cmd"));
+        let workspace = self.directory.join("agy-workspace");
+        let _ = fs::remove_file(workspace.join("bridge.cmd"));
+        // Only removes `agy-workspace` if it is completely empty.
+        let _ = fs::remove_dir(&workspace);
     }
 
     pub fn append_tray_error(&self, entry: &str) -> io::Result<()> {
@@ -455,10 +458,82 @@ mod tests {
         assert_eq!(settings.display_quota, QuotaKind::FiveHour);
         assert_eq!(settings.last_alert_reset_for(ProviderKind::Codex), Some(1_700_000_000));
         assert_eq!(settings.last_alert_reset_for(ProviderKind::Gemini), None);
-        assert!(settings.gemini_host_enabled);
         assert!(settings.gemini_auto_refresh_enabled);
         assert!(!settings.refresh_on_expand_enabled);
         assert_eq!(settings.refresh_on_expand_interval_mins, 10);
+    }
+
+    #[test]
+    fn v0_6_32_settings_with_legacy_gemini_host_enabled_deserialize_cleanly() {
+        for flag in [true, false] {
+            let settings: Settings = serde_json::from_value(serde_json::json!({
+                "provider": "gemini",
+                "refreshMinutes": 5,
+                "displayQuota": "fiveHour",
+                "locale": "zh-CN",
+                "theme": "dark",
+                "geminiHostEnabled": flag,
+                "geminiAutoRefreshEnabled": false,
+                "refreshOnExpandEnabled": true,
+                "refreshOnExpandIntervalMins": 15
+            }))
+            .unwrap();
+            assert_eq!(settings.provider, ProviderKind::Gemini);
+            assert!(!settings.gemini_auto_refresh_enabled);
+            assert!(settings.refresh_on_expand_enabled);
+            assert_eq!(settings.refresh_on_expand_interval_mins, 15);
+            assert_eq!(settings.locale, "zh-CN");
+            assert_eq!(settings.theme, "dark");
+        }
+    }
+
+    #[test]
+    fn cleanup_legacy_agy_host_files_removes_only_obsolete_artifacts() {
+        let suffix = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("codex-status-legacy-clean-{suffix}"));
+        let store = AppStore::at(dir.clone());
+        let workspace = dir.join("agy-workspace");
+        fs::create_dir_all(&workspace).unwrap();
+
+        // Obsolete files that should be removed
+        let legacy_settings = dir.join("agy-statusline-settings.json");
+        let legacy_root_bridge = dir.join("bridge.cmd");
+        let legacy_ws_bridge = workspace.join("bridge.cmd");
+        fs::write(&legacy_settings, b"{}").unwrap();
+        fs::write(&legacy_root_bridge, b"@echo off").unwrap();
+        fs::write(&legacy_ws_bridge, b"@echo off").unwrap();
+
+        // Protected user files that MUST remain untouched
+        let protected = [
+            dir.join("agy-quota.json"),
+            dir.join("settings.json"),
+            dir.join("usage-history.json"),
+            dir.join("snapshot.json"),
+            dir.join("tray-errors.log"),
+        ];
+        for path in &protected {
+            fs::write(path, b"keep").unwrap();
+        }
+
+        store.cleanup_legacy_agy_host_files();
+
+        assert!(!legacy_settings.exists());
+        assert!(!legacy_root_bridge.exists());
+        assert!(!legacy_ws_bridge.exists());
+        assert!(!workspace.exists(), "empty agy-workspace should be removed");
+        for path in &protected {
+            assert!(path.exists(), "protected file must survive cleanup: {}", path.display());
+        }
+
+        // If agy-workspace contains any unknown file, it must NOT be removed.
+        fs::create_dir_all(&workspace).unwrap();
+        let user_file = workspace.join("user-note.txt");
+        fs::write(&user_file, b"important").unwrap();
+        store.cleanup_legacy_agy_host_files();
+        assert!(user_file.exists());
+        assert!(workspace.exists());
+
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
