@@ -2,6 +2,14 @@
 
 All notable changes to CodexStatus are documented here.
 
+## [0.6.33] - 2026-12-04
+
+- Switch Gemini / Claude quota collection from the persistent hidden ConPTY `agy.exe` host and `--statusline-bridge` to compliant short-lived headless `agy -p /usage --output-format json --print-timeout 20s` execution (`src/gemini/fetcher.rs`), releasing ~230 MB of resident memory while leaving global `~/.gemini/antigravity-cli/settings.json` untouched.
+- Add headless safety and isolation hardening: `agy >= 1.1.11` semver gating cached by `(path, mtime)`, model-turn safety latch, strict `SUCCESS`-aware sign-in detection (preventing normal auth logs in `stderr` from triggering false `SignInRequired` holds), static Windows proxy + loopback `NO_PROXY` passthrough, fixed `temp_dir()` working directory, and `IsolatedChild` `JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 1` + `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + 28 s hard timeout to block `--bg-updater` console flashes and guarantee full cleanup.
+- Retain Plan A per-session activity-driven refreshes (`15–45s` anchored buffer, `8–14m` random cooldown, zero idle heartbeat), `Refresh on Open`, 30 s manual refresh debounce with cooldown pulse, and local expiration roll-to-100%; symmetrically sync the activity baseline on fetch failures and automatically pause auto/expand refreshes after timeouts or 3 consecutive failures until a manual refresh succeeds.
+- Remove the obsolete "Built-in agy service" (`内置 agy 服务`) row from the standalone Settings window (`src/ui/settings_layout.rs`, `src/ui/direct2d/settings_window.rs`, `src/app/settings_window.rs`) so Gemini and Codex share the same compact window height.
+- Safely clean up obsolete v0.6.32 ConPTY/bridge artifacts (`agy-statusline-settings.json`, `bridge.cmd`, and empty `agy-workspace/`) on startup with symlink/junction reparse-point protection while preserving all user data files, remain 100% backward-compatible with legacy `geminiHostEnabled` keys in `settings.json`, and exit silently with status 0 if invoked with the retired `--statusline-bridge` argument.
+
 ## [0.6.32] - 2026-11-30
 
 - Add a standalone Direct2D (with GDI fallback) `Settings…` (`设置…`) window (`src/ui/settings_layout.rs`, `src/ui/direct2d/settings_window.rs`, `src/app/settings_window.rs`) hosting provider switching, refresh controls, built-in `agy` service management, appearance/theme, interface language (`Auto` / `中文` / `English`), low-quota alert threshold, tray primary quota display, Start with Windows, and manual update check, with full light/dark/high-contrast and Per-Monitor DPI v2 support.

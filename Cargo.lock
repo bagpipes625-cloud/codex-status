@@ -68,7 +68,7 @@ dependencies = [
 
 [[package]]
 name = "codex-status"
-version = "0.6.32"
+version = "0.6.33"
 dependencies = [
  "base64",
  "chrono",
