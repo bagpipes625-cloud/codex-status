@@ -178,7 +178,8 @@ impl AppState {
             let _ = InvalidateRect(Some(self.flyout), None, false);
         }
         if next == ProviderKind::Gemini {
-            self.gemini_scheduler.on_initialized(crate::gemini::detect_agy_activity_mtime());
+            self.gemini_scheduler
+                .on_initialized(crate::gemini::sample_external_agy_processes().as_deref());
             self.refresh_gemini(false);
             self.sync_settings_window();
             return;

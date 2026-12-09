@@ -57,7 +57,7 @@ impl Default for Settings {
             last_alert_reset: None,
             last_alert_reset_gemini: None,
             gemini_auto_refresh_enabled: true,
-            refresh_on_expand_enabled: false,
+            refresh_on_expand_enabled: true,
             refresh_on_expand_interval_mins: 10,
         }
     }
@@ -467,6 +467,19 @@ mod tests {
         assert_eq!(settings.last_alert_reset_for(ProviderKind::Codex), Some(1_700_000_000));
         assert_eq!(settings.last_alert_reset_for(ProviderKind::Gemini), None);
         assert!(settings.gemini_auto_refresh_enabled);
+        assert!(settings.refresh_on_expand_enabled);
+        assert_eq!(settings.refresh_on_expand_interval_mins, 10);
+    }
+
+    #[test]
+    fn explicit_false_refresh_on_expand_in_existing_settings_is_preserved() {
+        let mut settings: Settings = serde_json::from_value(serde_json::json!({
+            "provider": "gemini",
+            "refreshOnExpandEnabled": false,
+            "refreshOnExpandIntervalMins": 10
+        }))
+        .unwrap();
+        settings.normalize();
         assert!(!settings.refresh_on_expand_enabled);
         assert_eq!(settings.refresh_on_expand_interval_mins, 10);
     }
@@ -569,13 +582,13 @@ mod tests {
     fn serializes_new_refresh_switches_with_exact_camel_case_keys_and_round_trips() {
         let non_default = Settings {
             gemini_auto_refresh_enabled: false,
-            refresh_on_expand_enabled: true,
+            refresh_on_expand_enabled: false,
             refresh_on_expand_interval_mins: 5,
             ..Settings::default()
         };
         let value = serde_json::to_value(&non_default).unwrap();
         assert_eq!(value.get("geminiAutoRefreshEnabled"), Some(&serde_json::json!(false)));
-        assert_eq!(value.get("refreshOnExpandEnabled"), Some(&serde_json::json!(true)));
+        assert_eq!(value.get("refreshOnExpandEnabled"), Some(&serde_json::json!(false)));
         assert_eq!(value.get("refreshOnExpandIntervalMins"), Some(&serde_json::json!(5)));
 
         let decoded: Settings = serde_json::from_value(value).unwrap();

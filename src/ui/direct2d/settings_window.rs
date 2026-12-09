@@ -614,8 +614,8 @@ fn draw_engine_card(
             draw_text_rect(
                 target,
                 locale.text(
-                    "Follows active session logs; zero idle refreshes",
-                    "仅单会话产出内容时跟进，挂机零刷新",
+                    "Follows active agy sessions; zero idle refreshes",
+                    "仅 agy 对话活跃时跟进，挂机零刷新",
                 ),
                 desc,
                 &f.row_desc,
@@ -1257,8 +1257,8 @@ pub(crate) fn paint_gdi(hdc: HDC, input: &SettingsPaintInput<'_>) {
                     hdc,
                     locale,
                     locale.text(
-                        "Follows active session logs; zero idle refreshes",
-                        "仅单会话产出内容时跟进，挂机零刷新",
+                        "Follows active agy sessions; zero idle refreshes",
+                        "仅 agy 对话活跃时跟进，挂机零刷新",
                     ),
                     gdi_rect(desc, dpi),
                     scale(11, dpi),

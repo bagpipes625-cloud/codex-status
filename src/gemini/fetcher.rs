@@ -2,6 +2,7 @@
 //! quota fetcher with version gating (`>= 1.1.11`), model-turn safety latch, sign-in hold
 //! detection, static proxy passthrough, and `IsolatedChild` JobObject timeout isolation.
 
+use crate::gemini::activity::{OwnAgyPidGuard, register_own_agy_pid};
 use crate::gemini::{
     BUCKET_CLAUDE_5H, BUCKET_CLAUDE_WEEKLY, BUCKET_GEMINI_5H, BUCKET_GEMINI_WEEKLY,
     CachedQuotaFile, QuotaBucketRecord, hash_account_email, quota_snapshot_from_file,
@@ -285,6 +286,13 @@ fn configure_agy_command_env(cmd: &mut Command) {
     }
 }
 
+/// Drops `isolated` before `_pid_guard` (declaration order) so the child process is terminated
+/// and reaped before its PID is removed from the own-PID exclusion registry.
+struct TrackedIsolatedChild {
+    isolated: IsolatedChild,
+    _pid_guard: OwnAgyPidGuard,
+}
+
 fn run_isolated_agy(
     agy_exe: &Path,
     args: &[&str],
@@ -299,13 +307,15 @@ fn run_isolated_agy(
         .stderr(Stdio::piped());
     configure_agy_command_env(&mut cmd);
 
-    let mut isolated = IsolatedChild::spawn_single_process(&mut cmd).map_err(|err| match err {
+    let isolated = IsolatedChild::spawn_single_process(&mut cmd).map_err(|err| match err {
         ProcessError::Spawn(io_err) => HeadlessFetchError::Execution(io_err.to_string()),
         ProcessError::Isolation(msg) => HeadlessFetchError::Execution(msg),
     })?;
+    let pid_guard = register_own_agy_pid(isolated.child.id());
+    let mut tracked = TrackedIsolatedChild { isolated, _pid_guard: pid_guard };
 
-    let stdout_pipe = isolated.child.stdout.take();
-    let stderr_pipe = isolated.child.stderr.take();
+    let stdout_pipe = tracked.isolated.child.stdout.take();
+    let stderr_pipe = tracked.isolated.child.stderr.take();
 
     let stdout_thread = thread::Builder::new()
         .name("codex-status-agy-stdout".to_owned())
@@ -325,26 +335,26 @@ fn run_isolated_agy(
 
     let deadline = Instant::now() + hard_timeout;
     let status = loop {
-        match isolated.child.try_wait() {
+        match tracked.isolated.child.try_wait() {
             Ok(Some(status)) => break Some(status),
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    isolated.terminate();
+                    tracked.isolated.terminate();
                     break None;
                 }
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 thread::sleep(remaining.min(CHILD_POLL_INTERVAL));
             }
             Err(_) => {
-                isolated.terminate();
+                tracked.isolated.terminate();
                 break None;
             }
         }
     };
 
-    // Ensure the JobObject is dropped before joining pipe readers so no descendant can hold
-    // stdout/stderr open indefinitely.
-    drop(isolated);
+    // Ensure the JobObject and child are dropped and reaped before joining pipe readers and
+    // unregistering the child PID.
+    drop(tracked);
 
     let stdout = stdout_thread.join().unwrap_or_default();
     let stderr = stderr_thread.join().unwrap_or_default();

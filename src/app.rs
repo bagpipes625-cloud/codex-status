@@ -461,7 +461,7 @@ pub fn run() -> Result<(), AppError> {
         ..Default::default()
     };
     let mut gemini_scheduler = crate::gemini::ActivityRefreshScheduler::new();
-    gemini_scheduler.on_initialized(crate::gemini::detect_agy_activity_mtime());
+    gemini_scheduler.on_initialized(crate::gemini::sample_external_agy_processes().as_deref());
     let state = Box::new(AppState {
         reset_panel,
         reset_results,

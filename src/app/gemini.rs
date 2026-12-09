@@ -28,13 +28,19 @@ pub(super) fn gemini_refresh_animation_active(
     in_flight || pulse_until.is_some_and(|until| now < until)
 }
 
+pub(super) fn should_immediately_hold_auto_refresh(
+    error: &crate::gemini::HeadlessFetchError,
+) -> bool {
+    error.is_sign_in_required()
+}
+
 pub(super) fn apply_gemini_auto_refresh_toggle(
     enabled: bool,
     scheduler: &mut crate::gemini::ActivityRefreshScheduler,
-    current_activity: Option<std::time::SystemTime>,
+    current_samples: Option<&[crate::gemini::ProcessSample]>,
 ) {
     if enabled {
-        scheduler.sync_activity_baseline(current_activity);
+        scheduler.sync_activity_baseline(current_samples);
     } else {
         scheduler.clear_pending_activity();
     }
@@ -159,8 +165,9 @@ impl AppState {
             Ok(success) => {
                 self.gemini_last_error = None;
                 self.gemini_last_updated_at = Some(success.snapshot.fetched_at);
-                self.gemini_scheduler
-                    .record_fetch_succeeded(crate::gemini::detect_agy_activity_mtime());
+                self.gemini_scheduler.record_fetch_succeeded(
+                    crate::gemini::sample_external_agy_processes().as_deref(),
+                );
                 let app_snapshot = AppServerSnapshot {
                     quota: success.snapshot,
                     token_usage: None,
@@ -173,11 +180,12 @@ impl AppState {
                 ));
             }
             Err(error) => {
-                let pause_auto_refresh = error.is_sign_in_required() || error.is_timed_out();
+                let pause_auto_refresh = should_immediately_hold_auto_refresh(&error);
                 self.gemini_last_error = Some(error.clone());
                 self.gemini_scheduler.record_fetch_failed(Instant::now(), pause_auto_refresh);
-                self.gemini_scheduler
-                    .sync_activity_baseline(crate::gemini::detect_agy_activity_mtime());
+                self.gemini_scheduler.sync_activity_baseline(
+                    crate::gemini::sample_external_agy_processes().as_deref(),
+                );
                 if self.slot(ProviderKind::Gemini).display.snapshot.is_none() {
                     self.finish_refresh(RefreshOutcome::unscoped_error(
                         ProviderKind::Gemini,
@@ -203,8 +211,8 @@ impl AppState {
             return;
         }
         let now = Instant::now();
-        let activity_mtime = crate::gemini::detect_agy_activity_mtime();
-        self.gemini_scheduler.observe_activity(now, activity_mtime);
+        let samples = crate::gemini::sample_external_agy_processes();
+        self.gemini_scheduler.observe_processes(now, samples.as_deref());
         if self.gemini_scheduler.should_trigger_activity_refresh(now) {
             self.trigger_gemini_headless_fetch();
         }
@@ -214,8 +222,13 @@ impl AppState {
         let next = !self.settings.gemini_auto_refresh_enabled;
         self.settings.gemini_auto_refresh_enabled = next;
         self.persist_settings();
-        let current_activity = if next { crate::gemini::detect_agy_activity_mtime() } else { None };
-        apply_gemini_auto_refresh_toggle(next, &mut self.gemini_scheduler, current_activity);
+        let current_samples =
+            if next { crate::gemini::sample_external_agy_processes() } else { None };
+        apply_gemini_auto_refresh_toggle(
+            next,
+            &mut self.gemini_scheduler,
+            current_samples.as_deref(),
+        );
     }
 
     pub(super) fn trigger_gemini_expand_refresh_if_ready(&mut self) {
@@ -291,32 +304,93 @@ mod tests {
     }
 
     #[test]
-    fn toggle_gemini_auto_refresh_clears_pending_and_syncs_baseline_without_regression() {
+    fn toggle_gemini_auto_refresh_clears_pending_and_syncs_baseline_without_false_trigger() {
         let start = Instant::now();
-        let t0 = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-        let t1 = t0 + Duration::from_secs(60);
-        let t2 = t0 + Duration::from_secs(600);
-        let t3 = t0 + Duration::from_secs(900);
+        let sample = |cpu_ms: u64, write_bytes: u64| crate::gemini::ProcessSample {
+            pid: 9001,
+            creation_time_100ns: 100,
+            cpu_time_100ns: cpu_ms * 10_000,
+            write_bytes,
+        };
+        let s0 = sample(1_000, 10_000_000);
+        let s1 = sample(1_500, 15_000_000);
+        let s2 = sample(3_000, 30_000_000);
+        let s3 = sample(3_600, 36_000_000);
 
         let mut sched = crate::gemini::ActivityRefreshScheduler::with_seed(91);
-        sched.on_initialized(Some(t0));
+        sched.on_initialized(Some(&[s0]));
         sched.record_fetch_started(start);
-        sched.record_fetch_succeeded(Some(t0));
-        assert!(sched.observe_activity(start + Duration::from_secs(10), Some(t1)));
+        sched.record_fetch_succeeded(Some(&[s0]));
+        assert!(sched.observe_processes(start + Duration::from_secs(10), Some(&[s1])));
 
         // Disabling clears pending activity so it will not fire after cooldown.
         apply_gemini_auto_refresh_toggle(false, &mut sched, None);
         let after_cd = start + Duration::from_secs(1_000);
         assert!(!sched.should_trigger_activity_refresh(after_cd));
 
-        // Re-enabling advances baseline to t2 without regressing if a later observation is older.
-        apply_gemini_auto_refresh_toggle(true, &mut sched, Some(t2));
-        assert!(!sched.observe_activity(after_cd + Duration::from_secs(1), Some(t2)));
-        apply_gemini_auto_refresh_toggle(true, &mut sched, Some(t1));
-        assert!(!sched.observe_activity(after_cd + Duration::from_secs(2), Some(t2)));
+        // Re-enabling advances baseline to s2 without false triggering on prior counters.
+        apply_gemini_auto_refresh_toggle(true, &mut sched, Some(&[s2]));
+        assert!(!sched.observe_processes(after_cd + Duration::from_secs(1), Some(&[s2])));
 
-        // Newer activity after re-enabling schedules normally.
-        assert!(sched.observe_activity(after_cd + Duration::from_secs(3), Some(t3)));
+        // Genuine new activity after re-enabling schedules normally.
+        assert!(sched.observe_processes(after_cd + Duration::from_secs(3), Some(&[s3])));
         assert!(sched.should_trigger_activity_refresh(after_cd + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn timeout_counts_toward_three_failures_while_sign_in_required_holds_immediately() {
+        use crate::gemini::{
+            ActivityRefreshScheduler, HeadlessFetchError, MAX_CONSECUTIVE_FAILURES_BEFORE_HOLD,
+        };
+
+        assert!(should_immediately_hold_auto_refresh(&HeadlessFetchError::SignInRequired));
+        assert!(!should_immediately_hold_auto_refresh(&HeadlessFetchError::TimedOut));
+        assert!(!should_immediately_hold_auto_refresh(&HeadlessFetchError::Execution(
+            "transient".to_owned(),
+        )));
+
+        let start = Instant::now();
+        let mut sched = ActivityRefreshScheduler::with_seed(303);
+        sched.on_initialized(Some(&[]));
+
+        // 1st and 2nd TimedOut errors must NOT engage permanent hold.
+        for i in 0_u64..2 {
+            let t = start + Duration::from_secs(i * 400);
+            sched.record_fetch_started(t);
+            sched.record_fetch_failed(
+                t + Duration::from_secs(28),
+                should_immediately_hold_auto_refresh(&HeadlessFetchError::TimedOut),
+            );
+            assert!(!sched.is_sign_in_hold());
+            assert_eq!(sched.consecutive_failures(), (i + 1) as u8);
+        }
+
+        // 3rd consecutive TimedOut engages hold.
+        let third = start + Duration::from_secs(800);
+        sched.record_fetch_started(third);
+        sched.record_fetch_failed(
+            third + Duration::from_secs(28),
+            should_immediately_hold_auto_refresh(&HeadlessFetchError::TimedOut),
+        );
+        assert_eq!(sched.consecutive_failures(), MAX_CONSECUTIVE_FAILURES_BEFORE_HOLD);
+        assert!(sched.is_sign_in_hold());
+
+        // Manual refresh success clears hold and failure count.
+        let recovery = third + Duration::from_secs(60);
+        assert!(sched.can_trigger_manual_refresh(recovery));
+        sched.record_fetch_started(recovery);
+        sched.record_fetch_succeeded(Some(&[]));
+        assert!(!sched.is_sign_in_hold());
+        assert_eq!(sched.consecutive_failures(), 0);
+
+        // Single SignInRequired immediately engages hold on first failure.
+        let auth_fail = recovery + Duration::from_secs(60);
+        sched.record_fetch_started(auth_fail);
+        sched.record_fetch_failed(
+            auth_fail + Duration::from_secs(2),
+            should_immediately_hold_auto_refresh(&HeadlessFetchError::SignInRequired),
+        );
+        assert!(sched.is_sign_in_hold());
+        assert_eq!(sched.consecutive_failures(), 1);
     }
 }
