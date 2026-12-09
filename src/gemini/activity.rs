@@ -426,13 +426,14 @@ impl ActivityRefreshScheduler {
     }
 
     /// Marks the in-flight headless fetch as succeeded, clearing `sign_in_hold` and failure
-    /// backoff and syncing the process baseline.
-    pub fn record_fetch_succeeded(&mut self, current_samples: Option<&[ProcessSample]>) {
+    /// backoff while preserving existing process baselines and any `pending_due_at` scheduled
+    /// from external activity observed while the fetch was in flight (own `agy.exe` PIDs are
+    /// already excluded by `OwnAgyPidGuard`).
+    pub fn record_fetch_succeeded(&mut self) {
         self.in_flight = false;
         self.sign_in_hold = false;
         self.consecutive_failures = 0;
         self.backoff_until = None;
-        self.sync_activity_baseline(current_samples);
     }
 
     /// Marks the in-flight headless fetch as failed, optionally activating `sign_in_hold`
@@ -455,7 +456,8 @@ impl ActivityRefreshScheduler {
     }
 
     /// Advances the process baseline to `current_samples` and clears any pending trigger so
-    /// re-enabling auto-refresh or completing a fetch does not immediately fire on prior activity.
+    /// initialization, re-enabling auto-refresh, or waking from system sleep does not immediately
+    /// fire on prior activity or post-resume reconnect bursts.
     pub fn sync_activity_baseline(&mut self, current_samples: Option<&[ProcessSample]>) {
         self.pending_due_at = None;
         match current_samples {
@@ -687,7 +689,7 @@ mod tests {
         // After initial fetch starts, cooldown (8..=14 min) applies.
         sched.record_fetch_started(start);
         assert!(sched.is_in_flight());
-        sched.record_fetch_succeeded(Some(&[p]));
+        sched.record_fetch_succeeded();
         assert!(!sched.is_in_flight());
 
         // New real conversation activity during cooldown is queued, not triggered immediately.
@@ -702,7 +704,7 @@ mod tests {
             start + Duration::from_secs(ACTIVITY_COOLDOWN_MAX_SECS + ACTIVITY_BUFFER_MAX_SECS);
         assert!(sched.should_trigger_activity_refresh(due_check));
         sched.record_fetch_started(due_check);
-        sched.record_fetch_succeeded(Some(&[p]));
+        sched.record_fetch_succeeded();
 
         // After cooldown expires, new activity waits for random 15..=45s buffer.
         let after_cd = due_check + Duration::from_secs(ACTIVITY_COOLDOWN_MAX_SECS + 10);
@@ -720,7 +722,7 @@ mod tests {
         let mut p = sample(1002, 10, 1_000, 10_000_000);
         sched.on_initialized(Some(&[p]));
         sched.record_fetch_started(start);
-        sched.record_fetch_succeeded(Some(&[p]));
+        sched.record_fetch_succeeded();
 
         let mut triggered_at = None;
         for step in 1_u64..=120 {
@@ -731,7 +733,7 @@ mod tests {
             if sched.should_trigger_activity_refresh(now) {
                 triggered_at = Some(step * 10);
                 sched.record_fetch_started(now);
-                sched.record_fetch_succeeded(Some(&[p]));
+                sched.record_fetch_succeeded();
                 break;
             }
         }
@@ -812,7 +814,7 @@ mod tests {
         // Manual refresh succeeds -> clears hold and resets failure count.
         assert!(sched.can_trigger_manual_refresh(later));
         sched.record_fetch_started(later);
-        sched.record_fetch_succeeded(Some(&[p]));
+        sched.record_fetch_succeeded();
         assert!(!sched.is_sign_in_hold());
         assert_eq!(sched.consecutive_failures(), 0);
         assert!(sched.can_trigger_expand_refresh(later + Duration::from_secs(30)));
@@ -833,7 +835,7 @@ mod tests {
         // Manual refresh succeeds -> clears sign-in hold.
         assert!(sched.can_trigger_manual_refresh(much_later));
         sched.record_fetch_started(much_later);
-        sched.record_fetch_succeeded(Some(&[p]));
+        sched.record_fetch_succeeded();
         assert!(!sched.is_sign_in_hold());
         assert_eq!(sched.consecutive_failures(), 0);
         assert!(sched.can_trigger_expand_refresh(much_later + Duration::from_secs(30)));
@@ -850,7 +852,7 @@ mod tests {
 
         sched.on_initialized(Some(&[p0]));
         sched.record_fetch_started(start);
-        sched.record_fetch_succeeded(Some(&[p0]));
+        sched.record_fetch_succeeded();
 
         // Activity arrives and queues a pending refresh.
         assert!(sched.observe_processes(start + Duration::from_secs(10), Some(&[p1])));
@@ -871,6 +873,43 @@ mod tests {
         assert!(sched.should_trigger_activity_refresh(
             after_cd + Duration::from_secs(5 + ACTIVITY_BUFFER_MAX_SECS),
         ));
+    }
+
+    #[test]
+    fn fetch_completion_preserves_in_flight_external_activity_and_triggers_after_cooldown() {
+        let start = Instant::now();
+        let mut sched = ActivityRefreshScheduler::with_seed(505);
+        let p0 = sample(1006, 10, 1_000, 10_000_000);
+        let p1 = sample(1006, 10, 1_400, 14_000_000);
+        let p2 = sample(1006, 10, 1_800, 18_000_000);
+        sched.on_initialized(Some(&[p0]));
+
+        // External activity observed while a fetch is in flight schedules `pending_due_at`.
+        sched.record_fetch_started(start);
+        assert!(sched.observe_processes(start + Duration::from_secs(5), Some(&[p1])));
+
+        // Fetch completion must NOT wipe `pending_due_at` or existing baselines.
+        sched.record_fetch_succeeded();
+        assert!(!sched.should_trigger_activity_refresh(start + Duration::from_secs(60)));
+        let after_first_cd =
+            start + Duration::from_secs(ACTIVITY_COOLDOWN_MAX_SECS + ACTIVITY_BUFFER_MAX_SECS);
+        assert!(
+            sched.should_trigger_activity_refresh(after_first_cd),
+            "activity observed during fetch must still trigger follow-up refresh after cooldown"
+        );
+
+        // Same invariant holds for non-hold fetch failures: external activity during a failing
+        // fetch survives `record_fetch_failed` and triggers once cooldown & backoff elapse.
+        sched.record_fetch_started(after_first_cd);
+        assert!(sched.observe_processes(after_first_cd + Duration::from_secs(5), Some(&[p2])));
+        sched.record_fetch_failed(after_first_cd + Duration::from_secs(10), false);
+        assert!(!sched.should_trigger_activity_refresh(after_first_cd + Duration::from_secs(60)));
+        let after_second_cd = after_first_cd
+            + Duration::from_secs(ACTIVITY_COOLDOWN_MAX_SECS + ACTIVITY_BUFFER_MAX_SECS);
+        assert!(
+            sched.should_trigger_activity_refresh(after_second_cd),
+            "activity observed during a failed fetch must survive until cooldown expires"
+        );
     }
 
     #[test]

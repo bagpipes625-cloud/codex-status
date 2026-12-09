@@ -69,10 +69,6 @@ impl HeadlessFetchError {
     pub fn is_sign_in_required(&self) -> bool {
         matches!(self, Self::SignInRequired)
     }
-
-    pub fn is_timed_out(&self) -> bool {
-        matches!(self, Self::TimedOut)
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -182,12 +178,12 @@ fn check_agy_version(agy_exe: &Path) -> Result<(u64, u64, u64), HeadlessFetchErr
     let output =
         run_isolated_agy(agy_exe, &["--version"], VERSION_CHECK_TIMEOUT, MAX_VERSION_OUTPUT_BYTES)
             .map_err(|err| match err {
-                HeadlessFetchError::TimedOut => {
-                    HeadlessFetchError::VersionCheckFailed("timed out".to_owned())
-                }
                 HeadlessFetchError::Execution(msg) => HeadlessFetchError::VersionCheckFailed(msg),
                 other => other,
             })?;
+    if output.timed_out {
+        return Err(HeadlessFetchError::VersionCheckFailed("timed out".to_owned()));
+    }
     let combined = format!(
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout),
@@ -228,6 +224,13 @@ pub fn fetch_headless_and_save(
         HEADLESS_HARD_TIMEOUT,
         MAX_HEADLESS_OUTPUT_BYTES,
     )?;
+    if output.timed_out {
+        let err = classify_timed_out_usage_output(&output.stdout, &output.stderr);
+        if matches!(err, HeadlessFetchError::ModelTurnBlocked) {
+            mark_path_model_turn_blocked(&agy_exe);
+        }
+        return Err(err);
+    }
 
     let now = Utc::now().timestamp();
     let parsed = parse_headless_usage_output(&output.stdout, &output.stderr, output.success, now);
@@ -249,6 +252,7 @@ pub fn fetch_headless_and_save(
 
 struct CapturedCommandOutput {
     success: bool,
+    timed_out: bool,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
 }
@@ -359,11 +363,38 @@ fn run_isolated_agy(
     let stdout = stdout_thread.join().unwrap_or_default();
     let stderr = stderr_thread.join().unwrap_or_default();
 
-    let Some(status) = status else {
-        return Err(HeadlessFetchError::TimedOut);
+    let (success, timed_out) = match status {
+        Some(exit) => (exit.success(), false),
+        None => (false, true),
     };
 
-    Ok(CapturedCommandOutput { success: status.success(), stdout, stderr })
+    Ok(CapturedCommandOutput { success, timed_out, stdout, stderr })
+}
+
+/// Defense-in-depth classification for timed-out `agy -p /usage` invocations: before returning
+/// `TimedOut`, inspect any captured stdout/stderr for an accidental model turn (so callers can
+/// latch the path) or an interactive sign-in prompt (so auto-refresh holds immediately).
+fn classify_timed_out_usage_output(stdout: &[u8], stderr: &[u8]) -> HeadlessFetchError {
+    if stdout.is_empty() && stderr.is_empty() {
+        return HeadlessFetchError::TimedOut;
+    }
+    let stdout_text = String::from_utf8_lossy(stdout);
+    let stderr_text = String::from_utf8_lossy(stderr);
+
+    if let Some(envelope) = extract_json_envelope(&stdout_text) {
+        if envelope_indicates_model_turn(&envelope) {
+            return HeadlessFetchError::ModelTurnBlocked;
+        }
+        if envelope_indicates_sign_in_required(&envelope) {
+            return HeadlessFetchError::SignInRequired;
+        }
+    }
+    if text_indicates_sign_in_required(&stderr_text)
+        || text_indicates_sign_in_required(&stdout_text)
+    {
+        return HeadlessFetchError::SignInRequired;
+    }
+    HeadlessFetchError::TimedOut
 }
 
 /// Scans `stdout` line-by-line for a JSON object envelope (tolerating surrounding CLI log noise),
@@ -1016,6 +1047,41 @@ mod tests {
             parse_headless_usage_output(payload.as_bytes(), b"", true, 1_796_000_000).unwrap();
         assert_eq!(record.quota.len(), 4);
         assert!((record.quota["gemini-weekly"].remaining_fraction - 0.96189).abs() < 1e-6);
+    }
+
+    #[test]
+    fn timed_out_output_defense_in_depth_detects_model_turn_and_sign_in_before_timeout() {
+        // Model-turn JSON emitted before hard timeout triggers ModelTurnBlocked so path can latch.
+        let model_turn = json!({
+            "conversation_id": "conv-timeout-1",
+            "status": "SUCCESS",
+            "num_turns": 1
+        })
+        .to_string();
+        assert_eq!(
+            classify_timed_out_usage_output(model_turn.as_bytes(), b""),
+            HeadlessFetchError::ModelTurnBlocked
+        );
+
+        // Interactive sign-in prompt stalling until hard timeout maps to SignInRequired.
+        assert_eq!(
+            classify_timed_out_usage_output(
+                b"",
+                b"Opening browser for interactive login. Please sign in to continue..."
+            ),
+            HeadlessFetchError::SignInRequired
+        );
+        assert_eq!(
+            classify_timed_out_usage_output(b"Not logged in; open your browser to sign in", b""),
+            HeadlessFetchError::SignInRequired
+        );
+
+        // Empty or generic partial logs fall through cleanly to TimedOut.
+        assert_eq!(classify_timed_out_usage_output(b"", b""), HeadlessFetchError::TimedOut);
+        assert_eq!(
+            classify_timed_out_usage_output(b"[info] fetching quota...", b"[warn] slow network"),
+            HeadlessFetchError::TimedOut
+        );
     }
 
     #[test]

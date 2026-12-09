@@ -936,7 +936,7 @@ mod tests {
 
         // 4. Manual retry succeeds -> clears sign-in hold; once interval elapses, TriggerGemini resumes.
         sched.record_fetch_started(t_later);
-        sched.record_fetch_succeeded(None);
+        sched.record_fetch_succeeded();
         let t_after_interval = t_later + Duration::from_secs(300);
         assert_eq!(
             decide_expand_refresh(&build(

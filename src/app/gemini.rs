@@ -165,9 +165,7 @@ impl AppState {
             Ok(success) => {
                 self.gemini_last_error = None;
                 self.gemini_last_updated_at = Some(success.snapshot.fetched_at);
-                self.gemini_scheduler.record_fetch_succeeded(
-                    crate::gemini::sample_external_agy_processes().as_deref(),
-                );
+                self.gemini_scheduler.record_fetch_succeeded();
                 let app_snapshot = AppServerSnapshot {
                     quota: success.snapshot,
                     token_usage: None,
@@ -183,9 +181,6 @@ impl AppState {
                 let pause_auto_refresh = should_immediately_hold_auto_refresh(&error);
                 self.gemini_last_error = Some(error.clone());
                 self.gemini_scheduler.record_fetch_failed(Instant::now(), pause_auto_refresh);
-                self.gemini_scheduler.sync_activity_baseline(
-                    crate::gemini::sample_external_agy_processes().as_deref(),
-                );
                 if self.slot(ProviderKind::Gemini).display.snapshot.is_none() {
                     self.finish_refresh(RefreshOutcome::unscoped_error(
                         ProviderKind::Gemini,
@@ -320,7 +315,7 @@ mod tests {
         let mut sched = crate::gemini::ActivityRefreshScheduler::with_seed(91);
         sched.on_initialized(Some(&[s0]));
         sched.record_fetch_started(start);
-        sched.record_fetch_succeeded(Some(&[s0]));
+        sched.record_fetch_succeeded();
         assert!(sched.observe_processes(start + Duration::from_secs(10), Some(&[s1])));
 
         // Disabling clears pending activity so it will not fire after cooldown.
@@ -379,7 +374,7 @@ mod tests {
         let recovery = third + Duration::from_secs(60);
         assert!(sched.can_trigger_manual_refresh(recovery));
         sched.record_fetch_started(recovery);
-        sched.record_fetch_succeeded(Some(&[]));
+        sched.record_fetch_succeeded();
         assert!(!sched.is_sign_in_hold());
         assert_eq!(sched.consecutive_failures(), 0);
 

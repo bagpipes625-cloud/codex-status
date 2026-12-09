@@ -1488,9 +1488,12 @@ impl AppState {
         let now = Utc::now().timestamp();
         self.refresh_time_sensitive_state();
         if self.settings.provider == ProviderKind::Gemini {
-            // Pure local check on wake: roll any expired windows locally and re-read
-            // `agy-quota.json` with zero headless CLI calls until real activity.
+            // Pure local check on wake: roll any expired windows locally, re-read
+            // `agy-quota.json`, and reset the external `agy.exe` activity baseline so
+            // post-resume reconnect bursts do not trigger spurious headless `/usage` calls.
             self.load_gemini_cached_snapshot();
+            self.gemini_scheduler
+                .sync_activity_baseline(crate::gemini::sample_external_agy_processes().as_deref());
             return;
         }
         if !self.active_slot().refreshing
