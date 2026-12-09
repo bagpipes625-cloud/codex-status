@@ -2,6 +2,14 @@
 
 All notable changes to CodexStatus are documented here.
 
+## [0.6.34] - 2026-12-09
+
+- Replace directory/SQLite-based Gemini conversation activity detection with pure read-only Win32 process counter monitoring (`src/gemini/activity.rs`: `CreateToolhelp32Snapshot`, `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)`, `GetProcessTimes`, and `GetProcessIoCounters`), eliminating all access to private Orca/`agy` data directories, SQLite WALs, and transcript files.
+- Prevent self-triggering and short-lived probe false positives: register CodexStatus-spawned `agy.exe` child PIDs via `OwnAgyPidGuard` until process termination/reaping, require a first-seen baseline before comparing deltas, enforce calibrated joint thresholds (`delta_cpu >= 60 ms && delta_write >= 64 KiB`) on matching `(pid, creation_time)` pairs, and preserve in-flight external activity (`pending_due_at` and existing baselines) across fetch completions so concurrent conversation turns still refresh after cooldown.
+- Enable `Refresh on Open` (`展开面板刷新`, 10-minute interval) by default for new installations (`Settings::default()`), while preserving existing users' persisted `settings.json` preferences (including explicit `refreshOnExpandEnabled: false`) without forced overwrites—existing users can enable it in one click from the `Settings…` (`设置…`) window.
+- Soften transient headless timeout handling: only explicit `SignInRequired` errors immediately engage `sign_in_hold`, while single `TimedOut` and transient execution failures follow exponential backoff and pause automatic/expand refreshes only after 3 consecutive failures (recoverable via manual refresh).
+- Harden wake-from-sleep and timeout edge cases: sync the external `agy.exe` process baseline in `handle_system_resume` (`src/app.rs`) to prevent post-resume reconnect bursts from triggering spurious refreshes, inspect captured `stdout`/`stderr` on `run_isolated_agy` timeouts (`src/gemini/fetcher.rs`) for accidental model-turn latches and interactive sign-in prompts before returning `TimedOut`, and remove dead `is_timed_out()` helper code.
+
 ## [0.6.33] - 2026-12-04
 
 - Switch Gemini / Claude quota collection from the persistent hidden ConPTY `agy.exe` host and `--statusline-bridge` to compliant short-lived headless `agy -p /usage --output-format json --print-timeout 20s` execution (`src/gemini/fetcher.rs`), releasing ~230 MB of resident memory while leaving global `~/.gemini/antigravity-cli/settings.json` untouched.
